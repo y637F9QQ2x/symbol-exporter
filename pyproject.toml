@@ -1,0 +1,18 @@
+[project]
+name = "symbol-exporter"
+version = "1.0.0"
+description = "Export names and types as ELF/DWARF symbols"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["symbol_exporter/core"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
