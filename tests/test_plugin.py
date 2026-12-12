@@ -53,33 +53,70 @@ def test_settings_registration_failures_are_logged(monkeypatch):
 
 def test_setting_descriptions_tell_the_truth():
     settings = dict(plugin.SETTINGS)
-    assert "MSVC" in settings["symbolExporter.useRawNames"]["description"]
-    assert "cannot demangle" in settings["symbolExporter.useRawNames"]["description"]
-    assert "__elf_header" in settings["symbolExporter.includeAutoNames"]["description"]
-    assert settings["symbolExporter.includeLocalLabels"]["default"] is False
-    assert settings["symbolExporter.includeImportStubs"]["default"] is True
+    assert "MSVC" in settings["symbol_exporter.useRawNames"]["description"]
+    assert "cannot demangle" in settings["symbol_exporter.useRawNames"]["description"]
+    assert "__elf_header" in settings["symbol_exporter.includeAutoNames"]["description"]
+    assert settings["symbol_exporter.includeLocalLabels"]["default"] is False
+    assert settings["symbol_exporter.includeImportStubs"]["default"] is True
 
 
 def test_load_options_follow_settings(registered, view):
     assert plugin.load_options(view) == bn_adapter.ExportOptions()
     settings = bn.Settings()
-    settings.set_bool("symbolExporter.includeDwarf", False)
-    settings.set_bool("symbolExporter.includeDataSymbols", False)
-    settings.set_bool("symbolExporter.includeAutoNames", False)
-    settings.set_bool("symbolExporter.useRawNames", False)
-    settings.set_bool("symbolExporter.includeImportStubs", False)
-    settings.set_bool("symbolExporter.includeLocalLabels", True)
-    settings.set_integer("symbolExporter.verifyLimit", 5000)
+    settings.set_bool("symbol_exporter.includeDwarf", False)
+    settings.set_bool("symbol_exporter.includeDataSymbols", False)
+    settings.set_bool("symbol_exporter.includeAutoNames", False)
+    settings.set_bool("symbol_exporter.useRawNames", False)
+    settings.set_bool("symbol_exporter.includeImportStubs", False)
+    settings.set_bool("symbol_exporter.includeLocalLabels", True)
+    settings.set_integer("symbol_exporter.verifyLimit", 5000)
     options = plugin.load_options(view)
     assert options == bn_adapter.ExportOptions(include_data=False, include_auto_names=False, use_raw_names=False,
                                                include_dwarf=False, verify_limit=1000, include_import_stubs=False,
                                                include_local_labels=True)
-    settings.set_integer("symbolExporter.verifyLimit", -3)
+    settings.set_integer("symbol_exporter.verifyLimit", -3)
     assert plugin.load_options(view).verify_limit == 0
 
 
 def test_load_options_without_registered_settings(view):
     assert plugin.load_options(view) == bn_adapter.ExportOptions()
+
+
+def test_settings_follow_the_package_naming_rule():
+    """One group named after the package; each key aliases the key earlier releases used."""
+    assert plugin.SETTINGS_GROUP == "symbol_exporter" == plugin.__name__.split(".")[-2]
+    assert plugin.LEGACY_SETTINGS_GROUP == "symbolExporter"
+    for key, properties in plugin.SETTINGS:
+        group, _, name = key.partition(".")
+        assert group == plugin.SETTINGS_GROUP and name and "." not in name, key
+        assert properties["aliases"] == [f"symbolExporter.{name}"], key
+    assert len({key for key, _ in plugin.SETTINGS}) == len(plugin.SETTINGS)
+
+
+def test_values_saved_under_the_earlier_keys_carry_over(monkeypatch, view):
+    """A user who changed settings in an earlier release keeps them after the keys were renamed."""
+    bn.Settings.values.update({
+        "symbolExporter.includeDwarf": False,
+        "symbolExporter.includeLocalLabels": True,
+        "symbolExporter.verifyLimit": 5,
+        "symbolExporter.useRawNames": False,
+        "symbol_exporter.useRawNames": True,  # already set under the new key: that value wins
+    })
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    assert plugin.register() is True
+    assert bn.Settings.rejected == []
+    settings = bn.Settings()
+    assert settings.get_bool("symbol_exporter.includeDwarf") is False
+    assert settings.get_bool("symbol_exporter.includeLocalLabels") is True
+    assert settings.get_integer("symbol_exporter.verifyLimit") == 5
+    assert plugin.load_options(view) == bn_adapter.ExportOptions(include_dwarf=False, include_local_labels=True,
+                                                                 verify_limit=5, use_raw_names=True)
+    assert not any(key.startswith("symbolExporter.") for key in bn.Settings.values)  # moved to the new keys
+    assert settings.get_bool("symbolExporter.includeDwarf") is False  # the earlier key resolves to the new one
+    # Registering again (a second install in the same process) keeps the carried-over values and warns nothing.
+    plugin._register_settings()
+    assert settings.get_bool("symbol_exporter.includeDwarf") is False
+    assert not any("could not register setting" in text for _, text in bn.LOG)
 
 
 def test_is_valid():
@@ -252,7 +289,7 @@ def test_waiting_resets_when_analysis_resumes(monkeypatch):
 def test_empty_exports_warn_and_write_nothing(registered, tmp_path):
     bv = bn.BinaryView(b"\x00" * 0x100, 0x10000, arch=bn.Architecture["x86"])
     bv.add_function(0x10010, None, size=4)
-    bn.Settings().set_bool("symbolExporter.includeAutoNames", False)
+    bn.Settings().set_bool("symbol_exporter.includeAutoNames", False)
     bn.queue_response("save_filename", str(tmp_path / "out.elf"))
     task = plugin.export_symbol_file_command(bv)
     assert task.outcome == "empty" and task.report is None

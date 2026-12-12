@@ -14,6 +14,23 @@ Everything that parses or produces these formats lives in a pure-Python core
 (`symbol_exporter/core`, standard library only) that has its own readers, so
 every output is re-parsed and compared in the test suite.
 
+Binary Ninja's own DWARF Export and other tools that inspired this one are
+credited under [Prior art](#prior-art).
+
+## Installation
+
+- **Extension Manager:** `Plugins > Manage Extensions`, search for
+  `Symbol Exporter` and install it (once it is listed there).
+- **Manually:** clone this repository into the Binary Ninja user plugin
+  folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+  ```
+  git clone https://github.com/y637F9QQ2x/symbol-exporter
+  ```
+
+Requires Binary Ninja build 10601 or newer with Python 3. There are no Python
+dependencies outside the standard library.
+
 ## Quick start: debugging with GDB or LLDB
 
 1. Start or attach to the process in the debugger and find the module's base
@@ -52,9 +69,9 @@ in a message box and written to the log.
 
 | Command | Prompts | Output |
 | --- | --- | --- |
-| Export ELF Symbol File... | file name | ELF symbol file (with DWARF unless disabled) |
-| Export Linker Map... | file name | MSVC-style linker map |
-| Export GDB/LLDB Bundle... | folder, runtime base address | `<binary>.sym.elf`, `<binary>.map`, `<binary>.gdb`, `<binary>.lldb` |
+| Plugins > Symbol Exporter > Export ELF Symbol File... | file name | ELF symbol file (with DWARF unless disabled) |
+| Plugins > Symbol Exporter > Export Linker Map... | file name | MSVC-style linker map |
+| Plugins > Symbol Exporter > Export GDB/LLDB Bundle... | folder, runtime base address | `<binary>.sym.elf`, `<binary>.map`, `<binary>.gdb`, `<binary>.lldb` |
 
 The runtime base prompt takes a hexadecimal address (`0x` prefix optional,
 WinDbg-style `` ` `` separators allowed); an empty answer uses the view's image
@@ -93,13 +110,18 @@ replaces either all four files or none of them.
   cannot demangle, are always exported demangled; optionally every name is
   exported demangled.  DWARF always records the unqualified name, the
   enclosing namespaces and the mangled linkage name.  Names are made valid
-  (NUL removed, invalid Unicode replaced, at most 16384 UTF-8 bytes).
+  (NUL removed, invalid Unicode replaced, at most 16384 UTF-8 bytes), and
+  control characters and bidirectional-text controls become `?`, so a name
+  from the binary cannot send terminal escape sequences through a debugger's
+  output.
 * **Types** (DWARF): integers, `char` variants, booleans, floats, wide
   characters, pointers, `const`/`volatile`, typedefs, structures, unions and
   classes (members, bit-fields, base classes), enumerations (enumerators and
   underlying type), arrays and function types, including recursive types such
   as `struct node { struct node *next; }`.  A reference to a structure that is
-  not defined becomes a declaration.  C++ references are exported as pointers.
+  not defined becomes a declaration.  C++ references are exported as pointers;
+  a pointer whose width differs from the address size gets its own name
+  (`void* __ptr32` in a 64-bit view).
 * **ARM**: Thumb functions get bit 0 set in their ELF symbol value, as the ARM
   ELF ABI specifies, and `$a`/`$t` mapping symbols mark ARM and Thumb code
   (also where an instruction-set switch happens inside a function); `$d` marks
@@ -119,7 +141,10 @@ tables and names you set are always exported, even a name you set to
 Entries that cannot be represented (no usable name, below the lowest mapped
 address, an address range past the end of the address space, an odd ARM
 function address) are skipped; the report and the log list the first of them
-with the reason.
+with the reason.  Details beyond the format limits are left out instead of the
+function: a function with more than 4096 chunks keeps only the size of its
+entry chunk, one with more than 1024 parameters gets no prototype, and a name
+nested more than 64 scopes deep keeps its symbol name without the scopes.
 
 ## Output formats
 
@@ -313,15 +338,22 @@ debuggers infer o32 for 32-bit and n64 for 64-bit files.
 
 ## Settings
 
-| Setting | Default | Effect |
-| --- | --- | --- |
-| `symbolExporter.includeDwarf` | on | Add DWARF debug information to ELF symbol files |
-| `symbolExporter.includeDataSymbols` | on | Export data symbols as well as functions |
-| `symbolExporter.includeAutoNames` | on | Export names Binary Ninja generated (see "Generated names") |
-| `symbolExporter.useRawNames` | on | Export raw Itanium/Rust mangled names (MSVC names are always demangled) |
-| `symbolExporter.includeImportStubs` | on | Export import stubs (`name@plt`) and import slots (`__imp_name`) inside the module |
-| `symbolExporter.includeLocalLabels` | off | Export local code labels (without DWARF, GDB may then show labels in backtraces) |
-| `symbolExporter.verifyLimit` | 16 | Number of verification lookups in the GDB/LLDB scripts (0-1000) |
+| Setting | Title | Default | Effect |
+| --- | --- | --- | --- |
+| `symbol_exporter.includeDwarf` | Embed DWARF Debug Info | on | Add DWARF debug information to ELF symbol files |
+| `symbol_exporter.includeDataSymbols` | Export Data Symbols | on | Export data symbols as well as functions |
+| `symbol_exporter.includeAutoNames` | Export Generated Names | on | Export names Binary Ninja generated (see "Generated names") |
+| `symbol_exporter.useRawNames` | Prefer Raw (Mangled) Names | on | Export raw Itanium/Rust mangled names (MSVC names are always demangled) |
+| `symbol_exporter.includeImportStubs` | Export Import Stubs and Slots | on | Export import stubs (`name@plt`) and import slots (`__imp_name`) inside the module |
+| `symbol_exporter.includeLocalLabels` | Export Local Labels | off | Export local code labels (without DWARF, GDB may then show labels in backtraces) |
+| `symbol_exporter.verifyLimit` | Script Verification Lookups | 16 | Number of verification lookups in the GDB/LLDB scripts (0-1000) |
+
+The settings are under `Settings > Symbol Exporter`.  Earlier releases named
+them `symbolExporter.<name>`; each setting lists its earlier key as an alias
+(Binary Ninja's `aliases` setting property for deprecated keys), so values
+saved under the earlier names are carried over to the new keys on upgrade.
+With the settings core of Binary Ninja 6.0, a user setting saved under an
+earlier key was checked to be read, and saved again, under the new key.
 
 ## Limitations
 
@@ -354,6 +386,50 @@ debuggers infer o32 for 32-bit and n64 for 64-bit files.
 * The linker map does not record sizes or types.
 * Generated scripts use absolute paths to the ELF symbol file.
 
+## Prior art
+
+Symbol Exporter is a modest, independent helper for one narrow workflow.  The
+idea of handing a disassembler's names and types to a debugger was worked out
+and shared by others well before it, and their work is gratefully
+acknowledged:
+
+* [DWARF Export](https://github.com/Vector35/binaryninja-api/tree/dev/plugins/dwarf/dwarf_export)
+  by Vector 35 ships with Binary Ninja (its *Export as DWARF* command) and
+  writes Binary Ninja's types, functions and data variables as DWARF in an
+  ELF file.  Its source is part of
+  [binaryninja-api](https://github.com/Vector35/binaryninja-api) (MIT); the
+  plugin's own crate declares Apache-2.0.  It is the natural choice whenever
+  its output covers what you need.
+* [syms2elf](https://github.com/danigargu/syms2elf) by Daniel García and
+  Jesús Olmos (GPL-3.0) writes the functions IDA Pro or radare2 identified
+  into an ELF symbol table; writing recovered names as ELF symbols for other
+  tools follows its example.
+* [dwarfexport](https://github.com/ALSchwalm/dwarfexport) by ALSchwalm
+  (LGPL-2.1) exports names, types and decompiled code from IDA Pro as DWARF
+  for GDB.
+* [ghidra2dwarf](https://github.com/cesena/ghidra2dwarf) by cesena (MIT)
+  brings the same approach to Ghidra.
+* [decomp2dbg](https://github.com/mahaloz/decomp2dbg) by Zion Basque
+  (BSD-2-Clause) connects GDB to a running decompiler (IDA Pro, Binary Ninja,
+  Ghidra, angr-management) and shows its symbols and decompilation live.
+* [ret-sync](https://github.com/bootleg/ret-sync) by Alexandre Gazet
+  (GPL-3.0; its Binary Ninja plugin MIT) keeps WinDbg, GDB, LLDB, x64dbg and
+  other debuggers in step with IDA, Ghidra and Binary Ninja.
+* IDA Pro's [Create MAP file](https://docs.hex-rays.com/ida-actions/producemap)
+  (Hex-Rays, commercial) writes a program's segments and names as a map file.
+
+Symbol Exporter covers just a part of what these tools offer: it writes a
+standalone ELF symbol file with DWARF 4, an MSVC-style linker map and small
+GDB and LLDB loader scripts, and it neither follows a live debugging session
+nor exports decompiled source.  No code from these projects is used; this
+implementation follows the public ELF (System V gABI and processor
+supplements), DWARF 4, PE/COFF, Mach-O and Microsoft linker `/MAP`
+documentation and the GDB and LLDB manuals.  The DWARF 4 standard (DWARF
+Debugging Information Format Committee, GNU Free Documentation License 1.3)
+was read as a reference; no text, figure or example from it is reproduced
+here.  Symbol Exporter is not affiliated with or endorsed by Vector 35,
+Hex-Rays or the authors of the projects above.
+
 ## Development
 
 ```
@@ -367,11 +443,13 @@ fake's signatures and enum values against the real API sources.
 
 The suite contains:
 
-* known-answer vectors: the LEB128 examples from the DWARF 4 standard
-  (section 7.6), the DWARF 4 Appendix D.1 compile unit and abbreviation table,
-  a hand-assembled DWARF unit with its abbreviations and string table, and
-  hand-assembled ELF32/ELF64 files, linker maps and PE, ELF and Mach-O headers
-  built from the format specifications;
+* known-answer vectors written for this suite: LEB128 boundary values
+  derived by hand from the encoding's definition, two hand-assembled DWARF
+  units with their abbreviation tables (one with its string table, one with a
+  `DW_FORM_indirect` attribute), and hand-assembled ELF32/ELF64 files, linker
+  maps and PE, ELF and Mach-O headers built from the format specifications.
+  No example, table or file from a specification or another project is
+  reproduced; every fixture is generated by the tests;
 * round trips of every writer through the matching reader, including the
   whole symbol model (prototypes, scopes, ranges, bindings, labels), every
   type constructor, and types and class members nested in namespaces and
@@ -392,4 +470,7 @@ The suite passes on CPython 3.10, 3.11, 3.12, 3.13 and 3.14.
 
 ## License
 
-MIT License. Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+`.github/workflows/release.yml` is the release workflow from Vector 35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT license),
+reproduced as published, with thanks.  Everything else in this repository:
+MIT, see [LICENSE](LICENSE).

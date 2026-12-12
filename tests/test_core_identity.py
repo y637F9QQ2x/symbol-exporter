@@ -13,7 +13,7 @@ from symbol_exporter.core.identity import BinaryIdentity, format_uuid, read_iden
 
 SEED = 42
 BUILD_ID = bytes(range(0xA0, 0xB4))
-GUID = bytes.fromhex("2181943a7c7485b3e78fa83b9dae2a69")  # stored little-endian: 3A948121-747C-B385-...
+GUID = bytes.fromhex("67452301ab89efcd0011223344556677")  # a made-up GUID {01234567-89AB-CDEF-...}, stored little-endian
 
 
 def reader(data: bytes):
@@ -31,26 +31,56 @@ def note(name: bytes, note_type: int, desc: bytes, order: str = "<", align: int 
 
 
 def elf(bits: int = 64, little: bool = True, *, machine: int = 62, flags: int = 0, osabi: int = 0,
-        notes: bytes = b"", via: str = "program", align: int = 4) -> bytes:
+        notes: bytes = b"", via: str = "program", align: int = 4, section_align: int | None = None) -> bytes:
+    """One note region found through a PT_NOTE segment, an SHT_NOTE section, or (``via="both"``) both."""
     order = "<" if little else ">"
     ident = b"\x7fELF" + bytes([1 if bits == 32 else 2, 1 if little else 2, 1, osabi, 2]) + bytes(7)
     header_size = 52 if bits == 32 else 64
     body_offset = header_size + (32 if bits == 32 else 56) + (40 if bits == 32 else 64) * 2
-    phnum = 1 if via == "program" else 0
-    shnum = 2 if via == "section" else 0
+    phnum = 1 if via in ("program", "both") else 0
+    shnum = 2 if via in ("section", "both") else 0
     phoff = header_size if phnum else 0
     shoff = header_size + (32 if bits == 32 else 56) if shnum else 0
+    section_align = align if section_align is None else section_align
     if bits == 32:
         header = struct.pack(order + "16sHHIIIIIHHHHHH", ident, 3, machine, 1, 0, phoff, shoff, flags, header_size, 32,
                              phnum, 40, shnum, 0)
         phdr = struct.pack(order + "IIIIIIII", 4, body_offset, 0, 0, len(notes), len(notes), 4, align)
-        shdrs = bytes(40) + struct.pack(order + "IIIIIIIIII", 0, 7, 2, 0, body_offset, len(notes), 0, 0, align, 0)
+        shdrs = bytes(40) + struct.pack(order + "IIIIIIIIII", 0, 7, 2, 0, body_offset, len(notes), 0, 0, section_align,
+                                        0)
     else:
         header = struct.pack(order + "16sHHIQQQIHHHHHH", ident, 3, machine, 1, 0, phoff, shoff, flags, header_size,
                              56, phnum, 64, shnum, 0)
         phdr = struct.pack(order + "IIQQQQQQ", 4, 4, body_offset, 0, 0, len(notes), len(notes), align)
-        shdrs = bytes(64) + struct.pack(order + "IIQQQQIIQQ", 0, 7, 2, 0, body_offset, len(notes), 0, 0, align, 0)
+        shdrs = bytes(64) + struct.pack(order + "IIQQQQIIQQ", 0, 7, 2, 0, body_offset, len(notes), 0, 0, section_align,
+                                        0)
     return header + phdr + shdrs + notes
+
+
+def note_table_elf(regions, body: bytes, *, program: bool = False) -> bytes:
+    """An ELF32 file whose PT_NOTE (or SHT_NOTE) headers cover the ``(offset, size)`` regions of ``body``."""
+    entry = 32 if program else 40
+    body_offset = 52 + len(regions) * entry
+    table = b""
+    for offset, size in regions:
+        if program:
+            table += struct.pack("<IIIIIIII", 4, body_offset + offset, 0, 0, size, size, 4, 4)
+        else:
+            table += struct.pack("<IIIIIIIIII", 0, 7, 2, 0, body_offset + offset, size, 0, 0, 4, 0)
+    ident = b"\x7fELF" + bytes([1, 1, 1, 0, 0]) + bytes(7)
+    header = struct.pack("<16sHHIIIIIHHHHHH", ident, 3, 3, 1, 0, 52 if program else 0, 0 if program else 52, 0, 52,
+                         32, len(regions) if program else 0, 40, 0 if program else len(regions), 0)
+    return header + table + body
+
+
+def counting_reader(data: bytes):
+    requests: list[tuple[int, int]] = []
+
+    def read(offset, length):
+        requests.append((offset, length))
+        return data[offset:offset + length]
+
+    return read, requests
 
 
 def pe(*, plus: bool = True, age: int = 1, signature: bytes = b"RSDS", debug_type: int = 2, with_debug: bool = True,
@@ -121,13 +151,64 @@ def test_elf_without_build_id_and_eight_byte_notes():
     [
         (b"\x7fELF" + bytes([3, 1]) + bytes(58), "class or byte order"),
         (b"\x7fELF" + bytes([2, 1]) + bytes(10), "past the end of the file"),
-        (elf(notes=struct.pack("<III", 100, 4, 3) + b"GNU\x00"), "note name"),
-        (elf(notes=struct.pack("<III", 4, 100, 3) + b"GNU\x00" + bytes(4)), "note descriptor"),
     ],
 )
 def test_malformed_elf(data, message):
     with pytest.raises(ParseError, match=message):
         identify(data)
+
+
+@pytest.mark.parametrize("via", ["program", "section"])
+@pytest.mark.parametrize(
+    "notes",
+    [
+        struct.pack("<III", 100, 4, 3) + b"GNU\x00",  # the note name overruns its region
+        struct.pack("<III", 4, 100, 3) + b"GNU\x00" + bytes(4),  # the note descriptor overruns its region
+    ],
+)
+def test_malformed_note_regions_keep_the_header_identity(notes, via):
+    """A bad note region is skipped: the ELF header fields still reach the symbol file."""
+    result = identify(elf(machine=243, flags=0x5, osabi=3, notes=notes, via=via))
+    assert result.format == "elf" and result.uuid is None and result.gdb_build_id is None
+    assert (result.elf.machine, result.elf.flags, result.elf.osabi) == (243, 0x5, 3)
+    with pytest.raises(ParseError, match="past the end of the file"):
+        identify(elf(notes=notes, via=via)[:40])  # a truncated header still raises
+
+
+def test_a_misparsed_note_segment_falls_back_to_the_note_sections():
+    """A PT_NOTE with p_align 8 that merges 4-aligned notes overruns; the SHT_NOTE (align 4) has the build-id."""
+    notes = note(b"GNU\x00", 1, bytes(16)) + note(b"GNU\x00", 3, BUILD_ID)
+    data = elf(notes=notes, via="both", align=8, section_align=4)
+    assert identify(elf(notes=notes, via="program", align=8)).uuid is None  # the segment alone misparses
+    result = identify(data)
+    assert result.uuid == BUILD_ID and result.elf.machine == 62
+
+
+@pytest.mark.parametrize("program", [False, True])
+def test_overlapping_note_headers_share_one_note_budget(program):
+    """Every header pointing into the same 1 MiB of empty notes used to rescan it: hours of CPU for a 2 MiB file."""
+    body = bytes((1 << 20) + 64 * 12)  # empty notes (all zero), 12 bytes each
+    data = note_table_elf([(12 * index, 1 << 20) for index in range(64)], body, program=program)
+    read, requests = counting_reader(data)
+    with pytest.raises(ParseError, match="ELF note data exceed the safety budget") as info:
+        read_identity(read, len(data))
+    assert not info.value.internal
+    header_reads = 4 + 16 + 52 + 64 * (32 if program else 40)
+    assert sum(length for _, length in requests) <= identity_module.MAX_NOTE_BYTES + header_reads
+
+
+@pytest.mark.parametrize("program", [False, True])
+def test_identical_note_headers_are_scanned_once(program):
+    body = note(b"Go\x00\x00", 4, b"go-build")
+    count = 1000 if not program else identity_module.MAX_PROGRAM_HEADERS
+    data = note_table_elf([(0, len(body))] * count, body, program=program)
+    read, requests = counting_reader(data)
+    result = read_identity(read, len(data))
+    assert result.format == "elf" and result.uuid is None
+    body_offset = len(data) - len(body)
+    assert [request for request in requests if request[0] == body_offset] == [(body_offset, len(body))]
+    oversized = note_table_elf([(0, identity_module.MAX_READ + 1)], body, program=program)
+    assert identify(oversized).uuid is None  # a corrupt size skips the region instead of failing
 
 
 def test_elf_table_limits(monkeypatch):
@@ -149,10 +230,10 @@ def test_elf_table_limits(monkeypatch):
 
 def test_pe_codeview_identity():
     result = identify(pe())
-    expected_guid = bytes.fromhex("3a948121747cb385e78fa83b9dae2a69")
+    expected_guid = bytes.fromhex("0123456789abcdef0011223344556677")
     assert result.format == "pe" and result.gdb_build_id == expected_guid
     assert result.uuid == expected_guid + b"\x00\x00\x00\x01"
-    assert result.uuid_text == "3A948121-747C-B385-E78F-A83B9DAE2A69-00000001"  # as LLDB prints it
+    assert result.uuid_text == "01234567-89AB-CDEF-0011-223344556677-00000001"  # as LLDB prints it
     assert identify(pe(age=0)).uuid == expected_guid
     assert identify(pe(plus=False)).uuid == result.uuid
 
@@ -235,9 +316,12 @@ def test_unknown_files_and_callback_problems():
 
 def test_fuzz_identity_parsers():
     rng = random.Random(SEED)
+    overlapping = [(12 * index, 12 * 16) for index in range(32)]  # note headers sharing one block of notes
     seeds = [elf(notes=note(b"GNU\x00", 3, BUILD_ID)), elf(32, False, notes=note(b"GNU\x00", 3, BUILD_ID, ">"),
                                                                 via="section"),
-             pe(), pe(plus=False), macho(), macho(is64=False, little=False)]
+             pe(), pe(plus=False), macho(), macho(is64=False, little=False),
+             note_table_elf(overlapping, bytes(12 * 48) + note(b"GNU\x00", 3, BUILD_ID)),
+             note_table_elf(overlapping, bytes(12 * 48), program=True)]
     recognised = 0
     for _ in range(3000):
         data = bytearray(rng.choice(seeds))

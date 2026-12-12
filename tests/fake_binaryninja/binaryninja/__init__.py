@@ -1,8 +1,12 @@
 """Minimal stand-in for the Binary Ninja Python API, used only by the tests.
 
-Only the names Symbol Exporter (and its tests) touch exist here.  Signatures
-and enum values follow the Binary Ninja Python API; ``tests/test_api_conformance.py``
-checks them against a local installation when one is available.  State the
+Only the names Symbol Exporter (and its tests) touch exist here.  This
+stand-in was written for this repository and contains no Binary Ninja code:
+it mirrors only the public interface (class, function and parameter names
+and enum values) of the Binary Ninja Python API, which Vector 35 publishes
+under the MIT license in binaryninja-api, so that the plugin can be tested
+without Binary Ninja.  ``tests/test_api_conformance.py`` checks that
+interface against a local installation when one is available.  State the
 tests inspect (registered commands, settings, log lines, prompts, started
 tasks) is recorded on module-level lists and classes; :func:`_reset` clears it.
 """
@@ -45,7 +49,7 @@ def log_error(text: Any, logger: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# enums (values copied from binaryninja/enums.py)
+# enums: the members used here, with the numeric values of the public API (binaryninja.enums)
 # ---------------------------------------------------------------------------
 
 
@@ -231,7 +235,16 @@ class Settings:
         if problem:
             Settings.rejected.append((key, problem))
             return False
+        if key in Settings.schema:
+            return False  # like Binary Ninja 6.0: a key is registered once; later calls return False
         Settings.schema[key] = props
+        # "aliases" names deprecated keys.  As Binary Ninja 6.0 does, a value stored under one of them (a
+        # settings file written by an earlier version) becomes the value of the new key, and the deprecated
+        # key resolves to the new one.  A value the new key already has is kept.
+        for alias in props.get("aliases", []):
+            if alias in Settings.values:
+                stored = Settings.values.pop(alias)
+                Settings.values.setdefault(key, stored)
         return True
 
     @staticmethod
@@ -261,12 +274,25 @@ class Settings:
         for scope in props.get("ignore", []):
             if scope not in _SCOPE_NAMES:
                 return f"bad ignore scope {scope}"
+        aliases = props.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) and "." in alias for alias in aliases):
+            return "aliases must be an array of setting keys"
+        if key in aliases:
+            return "a key cannot be its own alias"
         return None
 
+    @staticmethod
+    def _canonical(key: str) -> str:
+        """``key``, or the registered key that lists ``key`` among its aliases."""
+        if key in Settings.schema:
+            return key
+        return next((name for name, props in Settings.schema.items() if key in props.get("aliases", [])), key)
+
     def contains(self, key: str) -> bool:
-        return key in Settings.schema
+        return self._canonical(key) in Settings.schema
 
     def _get(self, key: str) -> Any:
+        key = self._canonical(key)
         if key not in Settings.schema:
             raise KeyError(f"setting {key!r} is not registered")
         return Settings.values.get(key, Settings.schema[key].get("default"))
@@ -281,6 +307,7 @@ class Settings:
         return str(self._get(key))
 
     def _set(self, key: str, value: Any) -> bool:
+        key = self._canonical(key)
         if key not in Settings.schema:
             return False
         Settings.values[key] = value
@@ -505,7 +532,7 @@ _ARCHITECTURES = {
 class _ArchitectureMeta(type):
     def __getitem__(cls, name: str) -> "Architecture":
         if name not in _ARCHITECTURES:
-            raise KeyError(f"'{name}' is not a valid architecture")
+            raise KeyError(f"fake architecture {name!r} is not defined")
         size, endianness = _ARCHITECTURES[name]
         return cls(name, size, endianness)
 

@@ -8,7 +8,7 @@
     "python3"
   ],
   "description": "Export names and types as ELF/DWARF symbols",
-  "longdescription": "",
+  "longdescription": "Writes the function and data names, types, prototypes and section layout recovered in Binary Ninja into files that debuggers and other tools load: an ELF symbol file with DWARF 4 debug information, an MSVC-style linker map, and GDB and LLDB scripts that load the symbols at a module's runtime address.\n\n## Features\n\n- ELF symbol file (32- or 64-bit, matching the architecture) with function, alias, import stub (`name@plt`) and slot (`__imp_name`), data and optional local label symbols, one placeholder section for each section of the binary, and the binary's ELF build-id, PE CodeView GUID or Mach-O UUID as `.note.gnu.build-id`, so GDB and LLDB can match the file to the module.\n- DWARF 4: functions with prototypes and split address ranges, typed data, namespaces and class members, and structures, unions, classes, enumerations, arrays, typedefs, pointers and base types.\n- MSVC-style linker map (`link.exe /MAP` layout) numbered by the binary's own sections.\n- GDB and LLDB scripts whose load address is one editable value (`$sym_base` or `--slide`), followed by verification lookups; the scripts never contain symbol names.\n- ARM and Thumb: the Thumb bit in function symbols and `$a`/`$t`/`$d` mapping symbols (`$x`/`$d` for AArch64).\n\n## Usage\n\nUse the commands in `Plugins > Symbol Exporter`: Export ELF Symbol File..., Export Linker Map... and Export GDB/LLDB Bundle... (asks for a folder and the module's runtime base address). Commands run in the background with Cancel and, while analysis is still running, ask whether to wait for it. Files are written through temporary files, and the bundle replaces all four of its files or none. Settings are under `Settings > Symbol Exporter`; values saved under the earlier `symbolExporter.*` keys are carried over.\n\nBinary Ninja's own DWARF Export and the other tools that inspired this helper are credited in the README; no code from them is used.",
   "license": {
     "name": "MIT",
     "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
@@ -24,7 +24,7 @@
     "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
   },
   "dependencies": {},
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Kazuma Matsumoto",
   "minimumbinaryninjaversion": 10601
 }

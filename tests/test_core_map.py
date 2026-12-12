@@ -51,32 +51,34 @@ EXPECTED_MAP = "\n".join([
     "",
 ]) + "\n"
 
+# Both samples below were written by hand for this suite in the layouts that link.exe /MAP and IDA's
+# map export produce (made-up module, symbols and numbers); no real map file is reproduced.
 MSVC_SAMPLE = """\
- test
+ demo
 
- Timestamp is 5e8b6b2a (Mon Apr  6 17:46:18 2020)
+ Timestamp is 12345678 (Wed Sep  5 22:51:36 1979)
 
  Preferred load address is 0000000140000000
 
  Start         Length     Name                   Class
- 0001:00000000 00000b3eH .text$mn                CODE
- 0002:00000000 00000148H .idata$5                DATA
- 0003:00000000 00000020H .data                   DATA
+ 0001:00000000 00000c20H .text$mn                CODE
+ 0002:00000000 00000090H .idata$5                DATA
+ 0003:00000000 00000040H .data                   DATA
 
   Address         Publics by Value              Rva+Base               Lib:Object
 
- 0000:00000000       __guard_flags              0000000000000000     <absolute>
- 0001:00000000       main                       0000000140001000 f   test.obj
- 0001:00000030       ?foo@@YAHH@Z               0000000140001030 f   test.obj
- 0001:000000a0       __security_init_cookie     00000001400010a0 f   LIBCMT:gs_support.obj
- 0002:00000000       __imp_ExitProcess          0000000140002000     kernel32:KERNEL32.dll
- 0003:00000010       g_counter                  0000000140003010     test.obj
+ 0000:00000000       __abs_marker               0000000000000000     <absolute>
+ 0001:00000000       main                       0000000140001000 f   demo.obj
+ 0001:00000030       ?scale@@YAHH@Z             0000000140001030 f   demo.obj
+ 0001:000000a0       rt_startup_hook            00000001400010a0 f   rtlib:startup.obj
+ 0002:00000000       __imp_DemoImport           0000000140002000     demodll:DEMO.dll
+ 0003:00000010       g_counter                  0000000140003010     demo.obj
 
  entry point at        0001:000000b8
 
  Static symbols
 
- 0001:00000100       static_helper              0000000140001100 f   test.obj
+ 0001:00000100       static_helper              0000000140001100 f   demo.obj
 """
 
 IDA_SAMPLE = """\
@@ -137,19 +139,18 @@ def test_empty_map_is_still_parseable():
 
 def test_parse_msvc_sample():
     parsed = parse_linker_map(MSVC_SAMPLE)
-    assert parsed.module_name == "test"
+    assert parsed.module_name == "demo"
     assert parsed.preferred_base == 0x140000000
     assert parsed.entry_point == (1, 0xB8)
-    assert parsed.sections == (MapSection(1, 0, 0xB3E, ".text$mn", "CODE"), MapSection(2, 0, 0x148, ".idata$5", "DATA"),
-                               MapSection(3, 0, 0x20, ".data", "DATA"))
-    assert parsed.publics[0] == MapPublic(0, 0, "__guard_flags", 0, False, "<absolute>", False)
-    assert parsed.publics[3] == MapPublic(1, 0xA0, "__security_init_cookie", 0x1400010A0, True,
-                                          "LIBCMT:gs_support.obj", False)
-    assert parsed.publics[-1] == MapPublic(1, 0x100, "static_helper", 0x140001100, True, "test.obj", True)
+    assert parsed.sections == (MapSection(1, 0, 0xC20, ".text$mn", "CODE"), MapSection(2, 0, 0x90, ".idata$5", "DATA"),
+                               MapSection(3, 0, 0x40, ".data", "DATA"))
+    assert parsed.publics[0] == MapPublic(0, 0, "__abs_marker", 0, False, "<absolute>", False)
+    assert parsed.publics[3] == MapPublic(1, 0xA0, "rt_startup_hook", 0x1400010A0, True, "rtlib:startup.obj", False)
+    assert parsed.publics[-1] == MapPublic(1, 0x100, "static_helper", 0x140001100, True, "demo.obj", True)
     symbols = symbols_from_map(parsed)
     assert [(s.name, s.addr, s.kind) for s in symbols] == [
-        ("main", 0x1000, FUNC), ("?foo@@YAHH@Z", 0x1030, FUNC), ("__security_init_cookie", 0x10A0, FUNC),
-        ("static_helper", 0x1100, FUNC), ("__imp_ExitProcess", 0x2000, OBJECT), ("g_counter", 0x3010, OBJECT)]
+        ("main", 0x1000, FUNC), ("?scale@@YAHH@Z", 0x1030, FUNC), ("rt_startup_hook", 0x10A0, FUNC),
+        ("static_helper", 0x1100, FUNC), ("__imp_DemoImport", 0x2000, OBJECT), ("g_counter", 0x3010, OBJECT)]
     assert all(s.size == 0 for s in symbols)
 
 
@@ -185,7 +186,7 @@ def test_symbols_from_map_base_handling():
     absolute = symbols_from_map(parsed, 0)
     assert absolute[0] == Symbol("main", 0x140001000, 0, FUNC)
     high = symbols_from_map(parsed, 0x140002000)
-    assert [s.name for s in high] == ["__imp_ExitProcess", "g_counter"]
+    assert [s.name for s in high] == ["__imp_DemoImport", "g_counter"]
     for base in (-1, True):
         with pytest.raises(ExportError):
             symbols_from_map(parsed, base)

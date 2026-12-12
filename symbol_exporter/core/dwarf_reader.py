@@ -61,6 +61,9 @@ ATTRIBUTE_FACTOR = 8
 STRING_FACTOR = 8
 #: Abbreviation bytes scanned may total this many times ``.debug_abbrev`` (units sharing overlapping tables).
 ABBREV_FACTOR = 2
+#: Range list entries decoded (or reused from the cache) may total this many per two bytes of ``.debug_ranges``
+#: (subprograms sharing one list, or pointing into the middle of one).
+RANGE_FACTOR = 2
 BUDGET_SLACK = 1 << 16
 
 
@@ -245,7 +248,7 @@ def _scan_abbrev_table(buf: bytes, offset: int) -> tuple[dict[int, AbbrevDecl], 
 class _State:
     """Bookkeeping shared by the units of one :func:`parse_debug_info` call."""
 
-    __slots__ = ("strings", "string_cache", "string_budget", "attribute_budget", "dies_left")
+    __slots__ = ("strings", "string_cache", "string_budget", "attribute_budget", "dies_left", "shared_values")
 
     def __init__(self, info: bytes, strings: bytes | None) -> None:
         self.strings = strings
@@ -254,6 +257,20 @@ class _State:
         self.string_budget = Budget(STRING_FACTOR * size + BUDGET_SLACK, "DW_FORM_strp strings")
         self.attribute_budget = Budget(ATTRIBUTE_FACTOR * len(info) + BUDGET_SLACK, "DIE attributes")
         self.dies_left = MAX_DIES
+        self.shared_values: dict[tuple[int, int, object], AttrValue] = {}
+
+    def shared(self, name: int, form: int, value: object) -> AttrValue:
+        """One immutable object per distinct zero-size attribute (``flag_present``, ``implicit_const``).
+
+        Such attributes consume no input bytes, so a fresh object for each
+        would cost far more memory than the input they came from; there are
+        at most as many distinct ones as attribute specifications.
+        """
+        key = (name, form, value)
+        item = self.shared_values.get(key)
+        if item is None:
+            item = self.shared_values[key] = AttrValue(name, form, value)
+        return item
 
     def string(self, offset: int) -> str:
         """Resolve a ``DW_FORM_strp`` offset (decoded once per offset)."""
@@ -422,7 +439,9 @@ def _read_attribute(reader: ByteReader, spec: AttrSpec, unit: _Unit) -> AttrValu
     if form == dw.DW_FORM_implicit_const:
         if spec.form != dw.DW_FORM_implicit_const or spec.implicit_const is None:
             raise ParseError("DW_FORM_implicit_const cannot be selected indirectly", reader.pos)
-        return AttrValue(spec.name, form, spec.implicit_const)
+        return unit.state.shared(spec.name, form, spec.implicit_const)
+    if form == dw.DW_FORM_flag_present:
+        return unit.state.shared(spec.name, form, True)
     return AttrValue(spec.name, form, _read_value(reader, form, unit))
 
 
@@ -452,8 +471,6 @@ def _read_value(reader: ByteReader, form: int, unit: _Unit) -> object:
         return reader.sleb128()
     if form == dw.DW_FORM_flag:
         return reader.u8()
-    if form == dw.DW_FORM_flag_present:
-        return True
     if form == dw.DW_FORM_data16:
         return reader.read(16)
     if form == dw.DW_FORM_ref_addr:
@@ -524,8 +541,13 @@ def _flag(die: DIE, name: int) -> bool:
     return value is True or (_integer(value) or 0) != 0
 
 
-def _range_list(data: bytes, offset: int, unit: CompileUnit, base: int) -> tuple[tuple[int, int], ...]:
-    """Absolute ``(start, end)`` pairs of the DWARF 2-4 range list at ``offset``."""
+def _range_list(data: bytes, offset: int, unit: CompileUnit, base: int,
+                budget: Budget) -> tuple[tuple[int, int], ...]:
+    """Absolute ``(start, end)`` pairs of the DWARF 2-4 range list at ``offset``.
+
+    Every entry decoded (base selectors and empty pairs included) is spent
+    from ``budget``, which all the lists of one summary share.
+    """
     size = unit.address_size
     marker = (1 << (8 * size)) - 1
     if offset < 0 or offset > len(data):
@@ -534,6 +556,7 @@ def _range_list(data: bytes, offset: int, unit: CompileUnit, base: int) -> tuple
     reader.seek(offset)
     result = []
     for _ in range(MAX_RANGE_ENTRIES):
+        budget.spend(1, offset)
         start, end = reader.uint(size), reader.uint(size)
         if start == 0 and end == 0:
             return tuple(result)
@@ -623,34 +646,41 @@ class _Types:
             return None
         if offset in self.keys:
             return self.keys[offset]  # type: ignore[index]
-        stack: list[int] = [offset]  # type: ignore[list-item]
-        active = {offset}
-        while stack:
-            current = stack[-1]
+        # Depth-first with explicit frames [node, dependencies, next index]: one pending dependency is pushed
+        # at a time, so ``path`` holds exactly the chain being resolved and a dependency on it is a real cycle
+        # (a sibling queued by the same parent but not yet resolved is not).
+        frames: list[list] = [[offset, None, 0]]
+        path = {offset}
+        while frames:
+            frame = frames[-1]
+            current = frame[0]
             if current in self.keys:
-                stack.pop()
-                active.discard(current)
+                frames.pop()
+                path.discard(current)
                 continue
             if current not in self.dies:
                 self.keys[current] = None
                 continue
-            dependencies = self._dependencies(current)
-            if dependencies is None:
-                self.keys[current] = _limited(self._direct(current))
-                self.nesting[current] = 0
+            if frame[1] is None:
+                dependencies = self._dependencies(current)
+                if dependencies is None:
+                    self.keys[current] = _limited(self._direct(current))
+                    self.nesting[current] = 0
+                    continue
+                frame[1] = [item for item in dependencies if _integer(item) is not None]
+            deps, index = frame[1], frame[2]
+            while index < len(deps) and deps[index] in self.keys:
+                index += 1
+            frame[2] = index
+            if index < len(deps):
+                item = deps[index]
+                if item in path:
+                    self.keys[current] = None  # a cycle of anonymous types
+                    continue
+                frames.append([item, None, 0])
+                path.add(item)
                 continue
-            pending = [item for item in dependencies if _integer(item) is not None and item not in self.keys]
-            if any(item in active for item in pending):
-                self.keys[current] = None  # a cycle of anonymous types
-                continue
-            if pending:
-                for item in pending:
-                    if item not in active:
-                        stack.append(item)  # type: ignore[arg-type]
-                        active.add(item)
-                continue
-            depth = 1 + max((self.nesting.get(item, 0) for item in dependencies if _integer(item) is not None),
-                            default=0)
+            depth = 1 + max((self.nesting.get(item, 0) for item in deps), default=0)
             self.nesting[current] = depth
             self.keys[current] = _limited(self._derived(current)) if depth <= MAX_TYPE_NESTING else None
         return self.keys[offset]  # type: ignore[index]
@@ -849,6 +879,10 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
     functions: list[DwarfFunction] = []
     variables: list[DwarfVariable] = []
     cu_bases: dict[int, int] = {}
+    # Lists shared by many subprograms are decoded once; reusing one still costs its length, so the range pairs
+    # handed out in total stay linear in the size of .debug_ranges.
+    range_budget = Budget(RANGE_FACTOR * (len(range_data) // 2) + BUDGET_SLACK, "range list entries")
+    range_cache: dict[tuple[int, int, int, bool], tuple[tuple[int, int], ...]] = {}
     for unit, die, scope in _walk(units):
         if die.tag == dw.DW_TAG_compile_unit:
             cu_bases[unit.offset] = _integer(die.get(dw.DW_AT_low_pc)) or 0
@@ -876,7 +910,15 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
             pieces: tuple[tuple[int, int], ...] = ()
             offset = die.get(dw.DW_AT_ranges)
             if _integer(offset) is not None and die.form(dw.DW_AT_ranges) != dw.DW_FORM_rnglistx:
-                pieces = _range_list(range_data, offset, unit, cu_bases.get(unit.offset, 0))  # type: ignore[arg-type]
+                cu_base = cu_bases.get(unit.offset, 0)
+                range_key = (offset, cu_base, unit.address_size, unit.little_endian)
+                cached = range_cache.get(range_key)  # type: ignore[arg-type]
+                if cached is None:
+                    pieces = _range_list(range_data, offset, unit, cu_base, range_budget)  # type: ignore[arg-type]
+                    range_cache[range_key] = pieces  # type: ignore[index]
+                else:
+                    range_budget.spend(len(cached), offset)  # type: ignore[arg-type]
+                    pieces = cached
             entry = die.get(dw.DW_AT_entry_pc)
             if low is None:
                 low = entry if die.form(dw.DW_AT_entry_pc) == dw.DW_FORM_addr else (pieces[0][0] if pieces else None)

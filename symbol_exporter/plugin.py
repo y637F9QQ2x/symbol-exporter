@@ -15,10 +15,21 @@ from .core.errors import SymbolExporterError
 from .core.models import parse_address
 
 TITLE = "Symbol Exporter"
-SETTINGS_GROUP = "symbolExporter"
+SETTINGS_GROUP = "symbol_exporter"
+#: The settings group earlier releases used (keys ``symbolExporter.<name>``).  Every current key lists its
+#: earlier name under ``"aliases"``, the property Binary Ninja's settings schema provides for deprecated
+#: keys: the settings core then reads a value saved under the earlier name as the value of the current key
+#: (checked with Binary Ninja 6.0 for a user settings file), so nobody loses a setting on upgrade.
+LEGACY_SETTINGS_GROUP = "symbolExporter"
+
+
+def _setting(name: str, properties: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """``(key, properties)`` for ``symbol_exporter.<name>``, aliased to the key earlier releases used."""
+    return f"{SETTINGS_GROUP}.{name}", {**properties, "aliases": [f"{LEGACY_SETTINGS_GROUP}.{name}"]}
+
 
 SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
-    ("symbolExporter.includeDwarf", {
+    _setting("includeDwarf", {
         "title": "Embed DWARF Debug Info",
         "type": "boolean",
         "default": True,
@@ -26,13 +37,13 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
                        "namespaces, and the types of functions and data (structures, unions, enumerations, arrays, "
                        "typedefs, pointers and basic types).",
     }),
-    ("symbolExporter.includeDataSymbols", {
+    _setting("includeDataSymbols", {
         "title": "Export Data Symbols",
         "type": "boolean",
         "default": True,
         "description": "Export named data variables as STT_OBJECT symbols in addition to functions.",
     }),
-    ("symbolExporter.includeAutoNames", {
+    _setting("includeAutoNames", {
         "title": "Export Generated Names",
         "type": "boolean",
         "default": True,
@@ -40,7 +51,7 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
                        "and the header symbols its loaders define (__elf_header, __dos_header...). Names from the "
                        "binary's symbol tables and names you set are always exported.",
     }),
-    ("symbolExporter.useRawNames", {
+    _setting("useRawNames", {
         "title": "Prefer Raw (Mangled) Names",
         "type": "boolean",
         "default": True,
@@ -48,21 +59,21 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
                        "themselves. MSVC-mangled names (?foo@@...), which GDB cannot demangle, are always exported "
                        "demangled. When off, every name is exported demangled. DWARF always records both forms.",
     }),
-    ("symbolExporter.includeImportStubs", {
+    _setting("includeImportStubs", {
         "title": "Export Import Stubs and Slots",
         "type": "boolean",
         "default": True,
         "description": "Also export the import stubs (PLT entries, import thunks) as name@plt functions and the "
                        "import address table or GOT slots as __imp_name objects, when they lie inside the module.",
     }),
-    ("symbolExporter.includeLocalLabels", {
+    _setting("includeLocalLabels", {
         "title": "Export Local Labels",
         "type": "boolean",
         "default": False,
         "description": "Also export local code labels as STT_NOTYPE symbols. Without DWARF, GDB may then show a "
                        "label instead of the function name in backtraces.",
     }),
-    ("symbolExporter.verifyLimit", {
+    _setting("verifyLimit", {
         "title": "Script Verification Lookups",
         "type": "number",
         "default": 16,
@@ -87,7 +98,8 @@ def _register_settings() -> None:
     settings = Settings()
     settings.register_group(SETTINGS_GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # Binary Ninja returns False for a key that is already registered (a second install of the plugin).
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             log_warn(f"{TITLE}: could not register setting {key}")
 
 
@@ -103,19 +115,19 @@ def load_options(bv: Any = None) -> bn_adapter.ExportOptions:
             return default
 
     try:
-        limit = int(settings.get_integer("symbolExporter.verifyLimit", bv))
+        limit = int(settings.get_integer("symbol_exporter.verifyLimit", bv))
     except Exception:  # noqa: BLE001
         limit = defaults.verify_limit
     limit = min(max(limit, 0), 1000)
     return bn_adapter.ExportOptions(
         include_functions=True,
-        include_data=flag("symbolExporter.includeDataSymbols", defaults.include_data),
-        include_auto_names=flag("symbolExporter.includeAutoNames", defaults.include_auto_names),
-        use_raw_names=flag("symbolExporter.useRawNames", defaults.use_raw_names),
-        include_dwarf=flag("symbolExporter.includeDwarf", defaults.include_dwarf),
+        include_data=flag("symbol_exporter.includeDataSymbols", defaults.include_data),
+        include_auto_names=flag("symbol_exporter.includeAutoNames", defaults.include_auto_names),
+        use_raw_names=flag("symbol_exporter.useRawNames", defaults.use_raw_names),
+        include_dwarf=flag("symbol_exporter.includeDwarf", defaults.include_dwarf),
         verify_limit=limit,
-        include_import_stubs=flag("symbolExporter.includeImportStubs", defaults.include_import_stubs),
-        include_local_labels=flag("symbolExporter.includeLocalLabels", defaults.include_local_labels),
+        include_import_stubs=flag("symbol_exporter.includeImportStubs", defaults.include_import_stubs),
+        include_local_labels=flag("symbol_exporter.includeLocalLabels", defaults.include_local_labels),
     )
 
 

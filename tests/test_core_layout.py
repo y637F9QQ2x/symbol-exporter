@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import bisect
+import random
+import time
+
 import pytest
 
 from symbol_exporter.core import layout as layout_module
@@ -231,3 +235,103 @@ def test_overlay_flag_validation():
     with pytest.raises(ExportError, match="overlay must be a bool"):
         Section(".tbss", 0, 1, DATA, overlay=1)  # type: ignore[arg-type]
     assert Section(".tbss", 0, 1).overlay is False
+
+
+# -- duplicate names at the length limit, and the cost of numbering -----------------------------------
+
+
+def _assert_distinct_valid_names(layout, count):
+    names = [section.name for section in layout]
+    assert len(names) == count and len(set(names)) == count
+    for name in names:
+        assert len(name) <= 128
+        Section(name, 0, 1)  # always valid
+
+
+@pytest.mark.parametrize("name, count", [("A" * 128, 2), ("A" * 128, 3), ("B" * 127, 12), ("C" * 126, 12)])
+def test_duplicate_names_at_the_length_limit_get_distinct_numbers(name, count):
+    """Numbering used to cut the suffix off again, so the loop never ended for names of 126-128 characters."""
+    sections = [Section(name, index * 0x10, index * 0x10 + 8, DATA) for index in range(count)]
+    layout = plan_sections([], sections)
+    _assert_distinct_valid_names(layout, count)
+    assert layout[0].name == name and layout[1].name == name[:126] + ".1"
+    assert all(section.name.startswith(name[:120]) for section in layout)
+    assert plan_sections([], layout) == layout  # the numbered names are kept as they are
+
+
+def test_many_duplicate_names_and_synthetic_runs_are_numbered_in_linear_time():
+    sections = [Section(".x", index * 0x10, index * 0x10 + 8, DATA) for index in range(20_000)]
+    symbols = [Symbol(f"s{index}", 0x100000 + index * 0x10, 4, FUNC if index % 2 else OBJECT)
+               for index in range(layout_module.MAX_SYNTHETIC_SECTIONS)]
+    started = time.monotonic()
+    layout = plan_sections(symbols, sections)
+    assert time.monotonic() - started < 30  # an algorithmic bound: numbering used to be quadratic
+    _assert_distinct_valid_names(layout, 20_000 + layout_module.MAX_SYNTHETIC_SECTIONS)
+    assert layout[0].name == ".x" and layout[1].name == ".x.1" and layout[19_999].name == ".x.19999"
+    synthetic = [section.name for section in layout if section.synthetic]
+    assert synthetic[:4] == [".data", ".text", ".data.1", ".text.1"]
+    assert synthetic[-1] == f".text.{layout_module.MAX_SYNTHETIC_SECTIONS // 2 - 1}"
+
+
+def _old_clean_real(sections):
+    """The overlay placement before the single-index rewrite (one index rebuild per overlay)."""
+    items = sorted(sections, key=lambda item: (item.overlay, item.start, -item.end, item.name, item.kind.value,
+                                               item.synthetic))
+    result, used, overlays = [], set(), []
+
+    def unique(name):
+        if name not in used:
+            used.add(name)
+            return name
+        counter = 1
+        while f"{name}.{counter}" in used:
+            counter += 1
+        used.add(f"{name}.{counter}")
+        return f"{name}.{counter}"
+
+    for section in items:
+        if section.overlay:
+            overlays.append(section)
+            continue
+        start = section.start
+        if result and start < result[-1].end:
+            start = result[-1].end
+        if start >= section.end:
+            continue
+        result.append(Section(unique(section.name), start, section.end, section.kind, section.synthetic))
+    for section in overlays:
+        index = SectionIndex(result)
+        start = section.start
+        if index.index_of(start) is not None:
+            continue
+        following = bisect.bisect_right(index._starts, start)
+        end = min(section.end, result[following].start) if following < len(result) else section.end
+        result.insert(following, Section(unique(section.name), start, end, section.kind, section.synthetic, True))
+    return result
+
+
+def test_overlay_placement_matches_the_previous_algorithm():
+    rng = random.Random(42)
+    kinds = (CODE, RODATA, DATA)
+    for _ in range(20):
+        sections = []
+        for _ in range(500):
+            start = rng.randrange(0, 0x4000)
+            sections.append(Section(rng.choice((".a", ".b", ".tbss", ".a.1")), start, start + rng.randint(1, 0x180),
+                                    rng.choice(kinds), rng.random() < 0.1, rng.random() < 0.4))
+        assert layout_module._clean_real(sections) == _old_clean_real(sections)
+
+
+def test_many_overlays_are_placed_in_linear_time():
+    count = 30_000
+    sections = []
+    for index in range(count):
+        sections.append(Section(".tbss", index * 0x20, index * 0x20 + 0x18, DATA, overlay=True))
+        sections.append(Section(".r", index * 0x20 + 0x10, index * 0x20 + 0x18, DATA))
+    started = time.monotonic()
+    layout = plan_sections([], sections)
+    assert time.monotonic() - started < 30  # an algorithmic bound: placement used to rebuild an index per overlay
+    assert len(layout) == 2 * count
+    overlays = [section for section in layout if section.overlay]
+    assert len(overlays) == count and all(section.size == 0x10 for section in overlays)
+    assert overlays[0].name == ".tbss" and overlays[-1].name == f".tbss.{count - 1}"

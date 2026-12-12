@@ -103,6 +103,10 @@ def test_settings_validation_and_storage():
                                                   '"description": "D"}')
     assert settings.contains("demo.flag") and settings.get_bool("demo.flag") is True
     assert settings.set_bool("demo.flag", False) and settings.get_bool("demo.flag") is False
+    # A key is registered once, as in Binary Ninja: a second registration returns False and changes nothing.
+    assert settings.register_setting("demo.flag", '{"title": "Other", "type": "boolean", "default": false, '
+                                                  '"description": "D"}') is False
+    assert bn.Settings.schema["demo.flag"]["title"] == "T" and bn.Settings.rejected == []
     assert settings.register_setting("demo.count", '{"title": "T", "type": "number", "default": 3, '
                                                    '"minValue": 0, "maxValue": 5, "description": "D"}')
     assert settings.set_integer("demo.count", 4) and settings.get_integer("demo.count") == 4
@@ -123,11 +127,37 @@ def test_settings_validation_and_storage():
         "wrongdefault": '{"title": "T", "type": "number", "default": true, "description": "D"}',
         "outofrange": '{"title": "T", "type": "number", "default": 9, "maxValue": 5, "description": "D"}',
         "badscope": '{"title": "T", "type": "boolean", "default": true, "description": "D", "ignore": ["Nope"]}',
+        "badalias": '{"title": "T", "type": "boolean", "default": true, "description": "D", "aliases": "old.x"}',
+        "selfalias": '{"title": "T", "type": "boolean", "default": true, "description": "D", '
+                     '"aliases": ["demo.selfalias"]}',
     }
     for name, properties in rejected.items():
         key = name if "." in name else f"demo.{name}"
         assert settings.register_setting(key, properties) is False, name
     assert len(bn.Settings.rejected) == len(rejected)
+
+
+def test_settings_aliases_carry_stored_values_over():
+    """Values saved under a deprecated key (listed in "aliases") become the new key's values."""
+    settings = bn.Settings()
+    bn.Settings.values.update({"oldGroup.flag": False, "oldGroup.count": 7, "oldGroup.kept": False, "demo.kept": True})
+    assert settings.register_group("demo", "Demo")
+    assert settings.register_setting("demo.flag", '{"title": "T", "type": "boolean", "default": true, '
+                                                  '"description": "D", "aliases": ["oldGroup.flag"]}')
+    assert settings.register_setting("demo.count", '{"title": "T", "type": "number", "default": 3, '
+                                                   '"description": "D", "aliases": ["oldGroup.count"]}')
+    assert settings.register_setting("demo.kept", '{"title": "T", "type": "boolean", "default": false, '
+                                                  '"description": "D", "aliases": ["oldGroup.kept"]}')
+    assert settings.register_setting("demo.fresh", '{"title": "T", "type": "boolean", "default": true, '
+                                                   '"description": "D", "aliases": ["oldGroup.fresh"]}')
+    assert settings.get_bool("demo.flag") is False and settings.get_integer("demo.count") == 7
+    assert settings.get_bool("demo.kept") is True  # a value of the new key wins over the deprecated one
+    assert settings.get_bool("demo.fresh") is True  # nothing saved: the default
+    assert "oldGroup.flag" not in bn.Settings.values  # moved to the new key
+    # The deprecated key resolves to the new one (as Binary Ninja 6.0's settings core does).
+    assert settings.contains("oldGroup.flag") and settings.get_bool("oldGroup.flag") is False
+    assert settings.set_integer("oldGroup.count", 9) and settings.get_integer("demo.count") == 9
+    assert not settings.contains("oldGroup.unknown")
 
 
 def test_commands_tasks_interaction_and_logging():

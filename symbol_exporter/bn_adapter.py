@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Sequence
 
@@ -33,6 +34,9 @@ from .core.identity import BinaryIdentity, read_identity
 from .core.layout import Section, SectionKind, plan_sections, sanitize_section_name
 from .core.map_writer import write_linker_map
 from .core.models import (
+    MAX_PARAMETERS,
+    MAX_RANGES,
+    MAX_SCOPE_DEPTH,
     MAX_TYPE_SIZE,
     MAX_TYPES,
     U64_MAX,
@@ -97,8 +101,16 @@ _LOADER_NAME_RE = re.compile(
     r"|chain_starts|thread_starts)"
 )
 _UNSAFE_FILE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+#: Names Windows maps to devices in any directory, also with an extension (``nul.dll.sym.elf``).
+_WINDOWS_DEVICES = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", *(f"COM{i}" for i in range(1, 10)),
+                              *(f"LPT{i}" for i in range(1, 10))})
 _CV_RE = re.compile(r"^(?:(?:const|volatile)\s+)+|(?:\s+(?:const|volatile))+$")
+#: Characters with a meaning in Markdown, escaped where untrusted names reach the report.
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]()<>#!|~{}])")
 _MAX_TYPE_DEPTH = 64
+#: Most type conversions (``key()`` calls) for one top-level type before the rest is cut off.
+_MAX_TYPE_STEPS = 200_000
+_ANONYMOUS_MARKER = " <anonymous #"
 _MAX_DETAILS = 20
 _PROGRESS_EVERY = 256
 _FAIL = object()
@@ -197,6 +209,14 @@ def _entries(count: int) -> str:
     return "1 entry" if count == 1 else f"{count} entries"
 
 
+def _markdown_text(text: str, limit: int = 300) -> str:
+    """Untrusted text (names from the analysed binary) as literal Markdown: shortened, printable, escaped."""
+    text = "".join(char if char.isprintable() else "?" for char in text)
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
+
+
 @dataclass(frozen=True)
 class ExportReport:
     """Outcome of one export: files, counts, skipped entries and how to load the result."""
@@ -232,7 +252,7 @@ class ExportReport:
             lines += [""] + list(self.instructions)
         if self.skipped:
             lines += ["", f"{_entries(self.skipped)} could not be exported:", ""]
-            lines += [f"* {detail}" for detail in self.skipped_details]
+            lines += [f"* {_markdown_text(detail)}" for detail in self.skipped_details]
             if self.skipped > len(self.skipped_details):
                 lines.append(f"* ... and {self.skipped - len(self.skipped_details)} more")
         return "\n".join(lines) + "\n"
@@ -429,6 +449,8 @@ def _pick_names(symbol: Any, fallback: Any, use_raw: bool) -> _Names | None:
     if demangled == raw:
         scope, base = (), raw  # Binary Ninja could not demangle it
     scope = tuple(sanitize_name(part) or "_" for part in scope)
+    if len(scope) > MAX_SCOPE_DEPTH:
+        return _Names(symtab, None, (), raw)  # too deep to describe: keep the names, drop the scope and debug name
     return _Names(symtab, base if base != symtab else None, scope, raw)
 
 
@@ -475,12 +497,35 @@ class _TypeConverter:
         self.address_size = address_size
         self.in_progress: set[str] = set()
         self.cycles: set[str] = set()
+        # Unnamed aggregates by shape (with the name ``<prefix>0>``) and the names taken per prefix, built on
+        # first use from the registry, so finding an identical one does not scan the whole registry.
+        self._anonymous: dict[TypeInfo, str] | None = None
+        self._anonymous_counts: dict[str, int] = {}
+        # Results per Binary Ninja type object, so a type shared by many members or parameters (an unnamed
+        # structure used twice in each of its parents, nested deeply) is converted once.  Only results that no
+        # depth or step limit cut short are kept: those do not depend on where the type was reached.
+        self._memo: dict[Any, str] = {}
+        self._failed: set[Any] = set()
+        self.cuts = 0
+        self.steps = 0
+
+    def _note(self, name: str, info: TypeInfo) -> None:
+        """Index a registered type for :meth:`anonymous` (only names containing ``<anonymous #``)."""
+        position = name.find(_ANONYMOUS_MARKER)
+        if position < 0 or self._anonymous is None:
+            return
+        prefix = name[:position + len(_ANONYMOUS_MARKER)]
+        self._anonymous_counts[prefix] = self._anonymous_counts.get(prefix, 0) + 1
+        if info.anonymous:
+            self._anonymous.setdefault(replace(info, name=prefix + "0>"), name)
 
     def register(self, info: TypeInfo) -> Any:
         if info.name not in self.registry:
             if len(self.registry) >= MAX_TYPES:
                 return _FAIL
             self.registry[info.name] = info
+            if self._anonymous is not None:
+                self._note(info.name, info)
         return info.name
 
     def make(self, *args: Any, **kwargs: Any) -> Any:
@@ -489,9 +534,36 @@ class _TypeConverter:
         except ExportError:
             return _FAIL
 
+    def convert(self, bn_type: Any, depth: int = 0) -> Any:
+        """Convert one top-level type (a symbol's or a parameter's), with a fresh step budget."""
+        self.steps = 0
+        return self.key(bn_type, depth)
+
     def key(self, bn_type: Any, depth: int = 0) -> Any:
-        if bn_type is None or depth > _MAX_TYPE_DEPTH:
+        if bn_type is None:
             return _FAIL
+        if depth > _MAX_TYPE_DEPTH:
+            self.cuts += 1
+            return _FAIL
+        known = _safe(lambda: self._memo.get(bn_type))
+        if known is not None:
+            return known
+        if _safe(lambda: bn_type in self._failed, False):
+            return _FAIL
+        self.steps += 1
+        if self.steps > _MAX_TYPE_STEPS:
+            self.cuts += 1
+            return _FAIL
+        cuts = self.cuts
+        result = self._convert(bn_type, depth)
+        if self.cuts == cuts:  # nothing was cut short: the result holds wherever the type is reached
+            if isinstance(result, str) and result in self.registry:
+                _safe(lambda: self._memo.__setitem__(bn_type, result))
+            elif result is _FAIL:
+                _safe(lambda: self._failed.add(bn_type))
+        return result
+
+    def _convert(self, bn_type: Any, depth: int) -> Any:
         type_class = _safe(lambda: bn_type.type_class)
         if type_class is None:
             return _FAIL
@@ -530,7 +602,10 @@ class _TypeConverter:
             target = None if target is _FAIL else target
             if width is None or not 1 <= width <= 16:
                 width = self.address_size
-            return self.make(derived_type_name(TypeEncoding.POINTER, target), width, TypeEncoding.POINTER, target)
+            name = derived_type_name(TypeEncoding.POINTER, target)
+            if width != self.address_size:
+                name = f"{name} __ptr{width * 8}"  # e.g. 'void* __ptr32' in a 64-bit view: not the same type
+            return self.make(name, width, TypeEncoding.POINTER, target)
         if type_class == TypeClass.ArrayTypeClass:
             element = self.key(_safe(lambda: bn_type.element_type), depth + 1)
             count = _int(_safe(lambda: bn_type.count))
@@ -565,18 +640,19 @@ class _TypeConverter:
 
     def anonymous(self, keyword: str, *args: Any, **kwargs: Any) -> Any:
         """Register an unnamed aggregate; identical ones share a key (``struct <anonymous #N>``)."""
-        prefix = f"{keyword} <anonymous #"
+        prefix = f"{keyword}{_ANONYMOUS_MARKER}"
         try:
             probe = TypeInfo(prefix + "0>", *args, anonymous=True, **kwargs)
         except ExportError:
             return _FAIL
-        count = 0
-        for name, info in self.registry.items():
-            if name.startswith(prefix):
-                count += 1
-                if replace(info, name=probe.name) == probe:
-                    return name
-        return self.make(f"{prefix}{count + 1}>", *args, anonymous=True, **kwargs)
+        if self._anonymous is None:  # first use: index what the registry already holds, in its order
+            self._anonymous = {}
+            for name, info in self.registry.items():
+                self._note(name, info)
+        existing = self._anonymous.get(probe)
+        if existing is not None:
+            return existing
+        return self.make(f"{prefix}{self._anonymous_counts.get(prefix, 0) + 1}>", *args, anonymous=True, **kwargs)
 
     def registered(self, bn_type: Any) -> str | None:
         reference = _safe(lambda: bn_type.registered_name)
@@ -704,7 +780,7 @@ def convert_type(bv: Any, bn_type: Any, registry: dict[str, TypeInfo], depth: in
     represented.  Recursive types are fine (``struct node { struct node *next; }``).
     """
     arch_size = _int(_safe(lambda: bv.arch.address_size)) or 8
-    result = _TypeConverter(bv, registry, arch_size).key(bn_type, depth)
+    result = _TypeConverter(bv, registry, arch_size).convert(bn_type, depth)
     return result if isinstance(result, str) else None
 
 
@@ -855,7 +931,7 @@ class _Collector:
     def type_key(self, bn_type: Any) -> str | None:
         if self.types is None or bn_type is None:
             return None
-        key = self.types.key(bn_type)
+        key = self.types.convert(bn_type)
         return key if isinstance(key, str) else None
 
     def blob_type(self, size: int) -> str | None:
@@ -888,7 +964,7 @@ def _prototype(ctx: _Collector, func: Any) -> dict[str, Any]:
     fields: dict[str, Any] = {"type_name": ctx.type_key(_safe(lambda: func.return_type))}
     function_type = _safe(lambda: func.type)
     parameters = _safe(lambda: list(function_type.parameters), None) if function_type is not None else None
-    if parameters is not None:
+    if parameters is not None and len(parameters) <= MAX_PARAMETERS:  # more cannot be described: no prototype
         params = []
         for parameter in parameters:
             name = sanitize_name(_safe(lambda parameter=parameter: parameter.name))
@@ -961,6 +1037,8 @@ def _collect_functions(ctx: _Collector) -> None:
         if len(ranges) < 2 or len(ranges) != len(merged) or not any(low <= start - ctx.origin < high
                                                                     for low, high in ranges):
             ranges = ()
+        if len(ranges) > MAX_RANGES:
+            ranges = ()  # too many chunks to describe: the function keeps the size of its entry chunk
         binding = _binding(bn_symbol)
         if stub:
             name = label if label.endswith("@plt") else label + "@plt"
@@ -1167,8 +1245,15 @@ def _file_label(bv: Any) -> str:
 
 
 def bundle_stem(bv: Any) -> str:
-    """File-name stem for exports: the binary's file name made filesystem-safe."""
+    """File-name stem for exports: the binary's file name made filesystem-safe.
+
+    A stem whose first component is a Windows device name (``nul.dll``,
+    ``CON``, ``com1.sys``) gets a ``_`` prefix, since Windows would otherwise
+    open the device instead of the file.
+    """
     stem = _UNSAFE_FILE_CHARS.sub("_", _file_label(bv)).strip("._")[:128]
+    if stem.split(".", 1)[0].upper() in _WINDOWS_DEVICES:
+        stem = "_" + stem
     return stem or "symbols"
 
 
@@ -1186,11 +1271,33 @@ def bundle_paths(bv: Any, directory: str) -> tuple[str, str, str, str]:
                  for suffix in (".sym.elf", ".map", ".gdb", ".lldb"))
 
 
-def _temporary(target: str, suffix: str) -> str:
-    return os.path.join(os.path.dirname(target), f".{os.path.basename(target)}.{os.getpid()}.{suffix}")
+def _create_own_file(target: str, suffix: str) -> tuple[str, int]:
+    """Create a new, randomly named ``.<name>.<random>.<suffix>`` file next to ``target``.
+
+    Returns its path and an open descriptor.  The file is created exclusively
+    (``O_EXCL``, and ``O_NOFOLLOW`` where the platform has it), so a file or
+    symbolic link planted under a predictable name cannot redirect the write.
+    Mode 0o666 lets the umask decide the permissions, as ``open()`` does.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    directory, base = os.path.dirname(target), os.path.basename(target)
+    for _ in range(100):
+        path = os.path.join(directory, f".{base}.{secrets.token_hex(8)}.{suffix}")
+        try:
+            return path, os.open(path, flags, 0o666)
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"cannot create a temporary file next to {target}")
 
 
-def _remove(path: str) -> None:
+def _discard_own_file(path: str) -> None:
+    """Delete a file that the current :func:`write_files_atomic` call created itself.
+
+    That is one of its staging temporaries, a backup it made (or reserved),
+    or a target it placed and is rolling back.  It is the plugin's only file
+    deletion; nothing else is ever removed.  ``tests/test_structure.py``
+    (``DELETE_ALLOWED``) allows ``os.remove`` in this function alone.
+    """
     try:
         os.remove(path)
     except OSError:
@@ -1205,9 +1312,9 @@ def write_file_atomic(path: str, data: bytes) -> None:
 def write_files_atomic(items: Sequence[tuple[str, bytes]]) -> None:
     """Write several files so that either all of them are replaced or none is.
 
-    Every file is first written to a temporary file next to it; only when all
-    writes succeeded are they renamed into place.  If a rename fails, the
-    files already replaced are restored from backups.
+    Every file is first written to a new, randomly named temporary file next
+    to it; only when all writes succeeded are they renamed into place.  If a
+    rename fails, the files already replaced are restored from backups.
     """
     targets = [os.path.abspath(path) for path, _ in items]
     for target in targets:
@@ -1217,37 +1324,42 @@ def write_files_atomic(items: Sequence[tuple[str, bytes]]) -> None:
     try:
         for path, data in items:
             target = os.path.abspath(path)
-            temporary = _temporary(target, "tmp")
+            temporary, descriptor = _create_own_file(target, "tmp")
             staged.append((temporary, target))
-            with open(temporary, "wb") as handle:
+            with os.fdopen(descriptor, "wb") as handle:
                 handle.write(data)
     except BaseException:
         for temporary, _ in staged:
-            _remove(temporary)
+            _discard_own_file(temporary)
         raise
     backups: list[tuple[str, str]] = []
     placed: list[str] = []
     try:
         for temporary, target in staged:
             if os.path.lexists(target):
-                backup = _temporary(target, "bak")
-                os.replace(target, backup)
+                backup, descriptor = _create_own_file(target, "bak")  # reserve an unpredictable name
+                os.close(descriptor)
+                try:
+                    os.replace(target, backup)
+                except BaseException:
+                    _discard_own_file(backup)  # the empty reservation
+                    raise
                 backups.append((backup, target))
             os.replace(temporary, target)
             placed.append(target)
     except BaseException:
         for target in placed:
-            _remove(target)
+            _discard_own_file(target)
         for backup, target in backups:
             try:
                 os.replace(backup, target)
             except OSError:
                 pass
         for temporary, _ in staged:
-            _remove(temporary)
+            _discard_own_file(temporary)
         raise
     for backup, _ in backups:
-        _remove(backup)
+        _discard_own_file(backup)
 
 
 # -- exports --------------------------------------------------------------------------------------
@@ -1255,9 +1367,9 @@ def write_files_atomic(items: Sequence[tuple[str, bytes]]) -> None:
 
 _EXCLUSION_TEXT = {
     "generated": ("{count} names were generated by Binary Ninja (such as sub_401000); enable "
-                  "'Export Generated Names' (symbolExporter.includeAutoNames) to include them."),
+                  "'Export Generated Names' (symbol_exporter.includeAutoNames) to include them."),
     "import": ("{count} import stubs or slots were left out; they are exported only when they lie inside the "
-               "module and 'Export Import Stubs and Slots' (symbolExporter.includeImportStubs) is on."),
+               "module and 'Export Import Stubs and Slots' (symbol_exporter.includeImportStubs) is on."),
     "external": "{count} external symbols name code in other modules and are never exported.",
 }
 
@@ -1267,7 +1379,7 @@ def _explain_empty(collection: Collection, options: ExportOptions) -> str:
     for reason, count in collection.excluded:
         lines.append("- " + _EXCLUSION_TEXT[reason].format(count=count))
     if not options.include_data:
-        lines.append("- Data symbols are turned off ('Export Data Symbols', symbolExporter.includeDataSymbols).")
+        lines.append("- Data symbols are turned off ('Export Data Symbols', symbol_exporter.includeDataSymbols).")
     if collection.skipped:
         lines.append(f"- {_entries(collection.skipped)} could not be represented: "
                      + "; ".join(collection.skipped_details[:5]))

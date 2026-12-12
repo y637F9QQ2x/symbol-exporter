@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import stat
 import struct
+import sys
 
 import binaryninja as bn
 import pytest
@@ -40,6 +42,9 @@ from symbol_exporter.core.identity import BinaryIdentity
 from symbol_exporter.core.layout import Section, SectionKind
 from symbol_exporter.core.map_writer import parse_linker_map, symbols_from_map
 from symbol_exporter.core.models import (
+    MAX_PARAMETERS,
+    MAX_RANGES,
+    MAX_SCOPE_DEPTH,
     Enumerator,
     Member,
     Parameter,
@@ -969,9 +974,9 @@ def test_nothing_to_export_writes_nothing_and_explains(tmp_path):
         with pytest.raises(NothingToExport) as info:
             export()
         text = info.value.explanation
-        assert "no files were written" in text and "symbolExporter.includeAutoNames" in text
-        assert "symbolExporter.includeImportStubs" in text and "never exported" in text
-        assert "symbolExporter.includeDataSymbols" in text and "too_low at 0x3f0000" in text
+        assert "no files were written" in text and "symbol_exporter.includeAutoNames" in text
+        assert "symbol_exporter.includeImportStubs" in text and "never exported" in text
+        assert "symbol_exporter.includeDataSymbols" in text and "too_low at 0x3f0000" in text
     assert os.listdir(tmp_path) == []
     empty = make_view()
     with pytest.raises(NothingToExport, match="no named functions or data symbols"):
@@ -1116,3 +1121,224 @@ def test_verification_lookups_prefer_functions_over_loader_header_symbols(tmp_pa
     assert len(lookups) == 4 and 0x403000 in lookups  # every real section is checked once
     assert all(0x401000 <= address < 0x402000 for address in lookups if address != 0x403000)
     assert not any(address < 0x401000 for address in lookups)  # no header symbol takes a lookup
+
+
+# -- large and hostile inputs ----------------------------------------------------------------------------
+
+
+def test_sections_whose_long_names_share_a_prefix_export(tmp_path):
+    """Names are cut to 128 characters; numbering the clash used to loop forever."""
+    prefix = "s" * 128
+    bv = make_view(filename="/x/app")
+    bv.add_section(prefix + "a" * 72, 0x401000, 0x100, bn.SectionSemantics.ReadOnlyCodeSectionSemantics)
+    bv.add_section(prefix + "b" * 72, 0x402000, 0x100, bn.SectionSemantics.ReadOnlyCodeSectionSemantics)
+    bv.add_function(0x401000, "f", size=4)
+    bv.add_function(0x402000, "g", size=4)
+    assert [section.name for section in view_sections(bv)] == [prefix, prefix]
+    export_bundle(bv, str(tmp_path))
+    numbered = prefix[:126] + ".1"
+    assert [section.name for section in collect(bv).sections] == [prefix, numbered]
+    image = read_elf((tmp_path / "app.sym.elf").read_bytes())
+    assert {prefix, numbered} <= {section.name for section in image.sections}
+    gdb = check_script((tmp_path / "app.gdb").read_text(encoding="utf-8"), "gdb")
+    assert gdb.sections == ((prefix, 0x401000), (numbered, 0x402000)) and gdb.addresses[0] == 0x401000
+
+
+def test_bundle_for_a_view_with_thousands_of_sections(tmp_path):
+    """The add-symbol-file line lists every section; about 1,500 of them used to fail the script check."""
+    count = 3000
+    bv = make_view(size=0x100000, filename="/x/objects.o")
+    for index in range(count):
+        bv.add_section(f".text.function_with_a_long_name_{index:04d}", 0x400000 + index * 0x100, 0x80,
+                       bn.SectionSemantics.ReadOnlyCodeSectionSemantics)
+    for index in range(0, count, 300):
+        bv.add_function(0x400000 + index * 0x100, f"f{index}", size=8)
+    report = export_bundle(bv, str(tmp_path))
+    assert len(report.paths) == 4
+    gdb = check_script((tmp_path / "objects.o.gdb").read_text(encoding="utf-8"), "gdb")
+    assert len(gdb.sections) == count and gdb.addresses[0] == 0x400000  # no .text: the first is positional too
+    assert gdb.sections[-1] == (f".text.function_with_a_long_name_{count - 1:04d}", 0x400000 + (count - 1) * 0x100)
+    image = read_elf((tmp_path / "objects.o.sym.elf").read_bytes())
+    assert sum(section.name.startswith(".text.function_with") for section in image.sections) == count
+
+
+def test_many_unnamed_unions_are_matched_without_rescanning_the_registry(monkeypatch):
+    """Finding an identical unnamed aggregate used to compare it with every registered one (minutes for 5,000)."""
+    count = 5000
+    bv = make_view(size=0x10000)
+    for index in range(count):
+        union = T.structure([bn.StructureMember(T.int(4), "a", 0), bn.StructureMember(T.array(T.char(), index + 1),
+                                                                                       "b", 0)],
+                            type=bn.StructureVariant.UnionStructureType)
+        record = T.structure_type(f"struct S{index}", union.width, [bn.StructureMember(union, "u", 0)])
+        address = 0x400000 + index * 8
+        bv._data_vars[address] = bn.DataVariable(bv, address, record)
+        bv._symbols.append(bn.Symbol(bn.SymbolType.DataSymbol, address, f"var{index}"))
+    calls = []
+    real_replace = bn_adapter.replace
+
+    def counting_replace(*args, **kwargs):
+        calls.append(1)
+        return real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(bn_adapter, "replace", counting_replace)
+    collection = collect(bv)
+    unions = {info.name: info for info in collection.types if info.name.startswith("union <anonymous #")}
+    assert len(unions) == count and "union <anonymous #1>" in unions and f"union <anonymous #{count}>" in unions
+    assert len(calls) <= len(collection.types) + count
+    by_name = {symbol.name: symbol for symbol in collection.symbols}
+    assert by_name["var0"].type_name == "struct S0" and by_name[f"var{count - 1}"].type_name == f"struct S{count - 1}"
+
+
+def test_shared_unnamed_types_are_converted_once(monkeypatch):
+    """Each level uses the level below twice: without memoisation the conversion doubles with every level."""
+    bv = make_view()
+    inner = T.structure([(T.int(4), "x")])
+    for _ in range(40):
+        inner = T.structure([(inner, "a"), (inner, "b")])
+    calls = []
+    real_key = bn_adapter._TypeConverter.key
+
+    def counting_key(self, bn_type, depth=0):
+        calls.append(depth)
+        return real_key(self, bn_type, depth)
+
+    monkeypatch.setattr(bn_adapter._TypeConverter, "key", counting_key)
+    registry: dict[str, TypeInfo] = {}
+    assert convert_type(bv, inner, registry) == "struct <anonymous #41>"
+    assert len(calls) < 500
+    expected = {
+        "int32_t": TypeInfo("int32_t", 4, TypeEncoding.SIGNED),
+        "struct <anonymous #1>": TypeInfo("struct <anonymous #1>", 4, TypeEncoding.STRUCT,
+                                          members=(Member("x", 0, "int32_t"),), anonymous=True),
+    }
+    for level in range(1, 41):
+        below = f"struct <anonymous #{level}>"
+        expected[f"struct <anonymous #{level + 1}>"] = TypeInfo(
+            f"struct <anonymous #{level + 1}>", 4 << level, TypeEncoding.STRUCT,
+            members=(Member("a", 0, below), Member("b", 2 << level, below)), anonymous=True)
+    assert registry == expected
+
+
+def test_pointers_of_another_width_get_their_own_type(tmp_path):
+    bv = make_view(filename="/x/app")
+    arch = bv.arch
+    record = T.structure_type("struct record", 16, [bn.StructureMember(T.pointer(arch, T.void(), width=4), "low", 0),
+                                                    bn.StructureMember(T.pointer(arch, T.void()), "full", 8)])
+    registry: dict[str, TypeInfo] = {}
+    assert convert_type(bv, record, registry) == "struct record"
+    assert registry["void*"] == TypeInfo("void*", 8, TypeEncoding.POINTER)
+    assert registry["void* __ptr32"] == TypeInfo("void* __ptr32", 4, TypeEncoding.POINTER)
+    members = (Member("low", 0, "void* __ptr32"), Member("full", 8, "void*"))
+    assert registry["struct record"].members == members
+    bv.define_user_data_var(0x403000, record, "rec")
+    export_symbol_file(bv, str(tmp_path / "app.elf"))
+    types = {info.name: info for info in read_symbol_file((tmp_path / "app.elf").read_bytes(), 0x400000).types}
+    assert (types["void* __ptr32"].size, types["void*"].size) == (4, 8)
+    assert types["struct record"].members == members
+
+
+def test_details_beyond_the_format_limits_do_not_drop_the_function(tmp_path):
+    """Too many chunks, parameters or scopes used to skip the whole function (and its aliases) from every output."""
+    bv = make_view(size=0x20000, filename="/x/app")
+    chunks = [(0x401000 + index * 0x10, 0x401000 + index * 0x10 + 8) for index in range(MAX_RANGES + 904)]
+    bv.add_function(0x401000, "many_chunks", address_ranges=chunks)
+    bv.add_function(0x41F000, "wide", size=8,
+                    params=[(T.int(4), f"p{index}") for index in range(MAX_PARAMETERS + 76)])
+    qualified = "::".join(f"n{index}" for index in range(MAX_SCOPE_DEPTH + 6)) + "::deep"
+    bv.add_function(0x41F100, "_ZN2n04deepEv", full_name=qualified + "()", short_name=qualified, size=8)
+    collection = collect(bv)
+    assert collection.skipped == 0 and collection.skipped_details == ()
+    by_name = {symbol.name: symbol for symbol in collection.symbols}
+    assert by_name["many_chunks"].ranges == () and by_name["many_chunks"].size == 8
+    assert by_name["wide"].params is None and not by_name["wide"].variadic
+    deep = by_name["_ZN2n04deepEv"]
+    assert (deep.scope, deep.debug_name, deep.linkage_name) == ((), None, "_ZN2n04deepEv")
+    export_symbol_file(bv, str(tmp_path / "app.elf"))
+    exported = {symbol.name: symbol for symbol in read_symbol_file((tmp_path / "app.elf").read_bytes(),
+                                                                   0x400000).symbols}
+    assert {"many_chunks", "wide", "_ZN2n04deepEv"} <= set(exported)
+    assert exported["many_chunks"].ranges == () and exported["wide"].params is None
+    assert exported["_ZN2n04deepEv"].scope == ()
+
+
+def test_report_markdown_escapes_names_from_the_binary():
+    detail = "[a](file:///x) <img src=y> `z` at 0x1: why"
+    markdown = ExportReport(("a.elf",), 1, 0, 0, 1, skipped_details=(detail,)).markdown()
+    line = next(line for line in markdown.splitlines() if line.endswith("why"))
+    assert line == "* \\[a\\]\\(file:///x\\) \\<img src=y\\> \\`z\\` at 0x1: why"
+    body = line[2:]
+    for index, char in enumerate(body):
+        if char in "[]()<>`":
+            assert body[index - 1] == "\\", (index, char)
+    long = ExportReport(("a.elf",), 1, 0, 0, 1, skipped_details=("x" * 5000 + "\x1b",)).markdown()
+    assert "* " + "x" * 300 + "...\n" in long and "x" * 301 not in long
+
+
+def test_control_characters_in_names_do_not_reach_the_outputs(tmp_path):
+    bv = make_view(filename="/x/app")
+    bv.add_function(0x401000, "evil\x1b]52;c;AAAA\x07", size=4)
+    assert [symbol.name for symbol in collect(bv).symbols] == ["evil?]52;c;AAAA?"]
+    export_symbol_file(bv, str(tmp_path / "app.elf"))
+    names = [symbol.name for symbol in read_symbol_file((tmp_path / "app.elf").read_bytes(), 0x400000).symbols]
+    assert names == ["evil?]52;c;AAAA?"]
+
+
+@pytest.mark.parametrize(
+    "filename, stem",
+    [
+        ("/x/nul.dll", "_nul.dll"),
+        ("/x/CON", "_CON"),
+        ("C:\\db\\com1.sys.bndb", "_com1.sys"),
+        ("/x/Lpt9.bin", "_Lpt9.bin"),
+        ("/x/aux.c.o", "_aux.c.o"),
+        ("/x/console.exe", "console.exe"),
+        ("/x/nullify.bin", "nullify.bin"),
+        ("/x/com10.sys", "com10.sys"),
+    ],
+)
+def test_bundle_stem_avoids_windows_device_names(filename, stem):
+    assert bundle_stem(make_view(filename=filename)) == stem
+
+
+def _one_function_view():
+    bv = make_view(filename="/x/app")
+    bv.add_function(0x401000, "main", size=4)
+    return bv
+
+
+def test_temporary_names_are_random_and_retried_when_taken(tmp_path, monkeypatch):
+    names = iter(["taken", "fresh"])
+    monkeypatch.setattr(bn_adapter.secrets, "token_hex", lambda nbytes: next(names))
+    (tmp_path / ".out.elf.taken.tmp").write_bytes(b"someone else's")
+    export_symbol_file(_one_function_view(), str(tmp_path / "out.elf"))
+    assert (tmp_path / ".out.elf.taken.tmp").read_bytes() == b"someone else's"  # never opened or removed
+    assert sorted(os.listdir(tmp_path)) == [".out.elf.taken.tmp", "out.elf"]
+    assert read_symbol_file((tmp_path / "out.elf").read_bytes(), 0x400000).symbols[0].name == "main"
+    monkeypatch.setattr(bn_adapter.secrets, "token_hex", lambda nbytes: "taken")
+    with pytest.raises(FileExistsError, match="cannot create a temporary file"):
+        write_file_atomic(str(tmp_path / "out.elf"), b"new")
+    assert (tmp_path / "out.elf").read_bytes() != b"new"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need privileges on Windows")
+def test_planted_symbolic_links_at_the_old_temporary_names_are_not_followed(tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"precious")
+    planted = [tmp_path / f".out.elf.{os.getpid()}.{suffix}" for suffix in ("tmp", "bak")]
+    for link in planted:
+        os.symlink(victim, link)  # the predictable names the previous scheme used
+    (tmp_path / "out.elf").write_bytes(b"old")  # an existing target is backed up too
+    export_symbol_file(_one_function_view(), str(tmp_path / "out.elf"))
+    assert victim.read_bytes() == b"precious"
+    assert all(os.path.islink(link) for link in planted)
+    assert read_symbol_file((tmp_path / "out.elf").read_bytes(), 0x400000).symbols[0].name == "main"
+    assert sorted(os.listdir(tmp_path)) == sorted([link.name for link in planted] + ["out.elf", "victim.txt"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_exported_files_get_the_permissions_the_umask_allows(tmp_path):
+    mask = os.umask(0)
+    os.umask(mask)
+    export_symbol_file(_one_function_view(), str(tmp_path / "out.elf"))
+    assert stat.S_IMODE(os.stat(tmp_path / "out.elf").st_mode) == 0o666 & ~mask

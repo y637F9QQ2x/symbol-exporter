@@ -318,3 +318,10 @@ def test_settings_properties_follow_the_core_schema():
         assert set(properties) <= allowed, key
         assert {"title", "type", "description", "default"} <= set(properties), key
         assert properties["type"] in {"array", "boolean", "number", "string", "object"}
+
+
+def test_settings_aliases_name_deprecated_keys():
+    """The settings were renamed; the earlier keys are carried over through the documented "aliases" property."""
+    with open(os.path.join(API, "settings.py"), encoding="utf-8") as handle:
+        rows = [line.strip() for line in handle if line.strip().startswith('"aliases"')]
+    assert rows and "deprecated setting key" in rows[0], rows

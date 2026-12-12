@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from .byte_reader import ByteReader
+from .byte_reader import Budget, ByteReader
 from .errors import ParseError, guard_parser
 
 __all__ = [
@@ -37,6 +37,9 @@ MAX_PE_SECTIONS = 96
 MAX_DEBUG_ENTRIES = 64
 MAX_LOAD_COMMANDS = 65536
 MAX_BUILD_ID = 64
+#: Most note bytes one ELF file may have scanned in total, over all its note segments and sections
+#: (overlapping note headers could otherwise rescan the same region thousands of times).
+MAX_NOTE_BYTES = 2 << 20
 
 NT_GNU_BUILD_ID = 3
 PT_NOTE = 4
@@ -124,7 +127,10 @@ def read_identity(read: Reader, size: int | None = None) -> BinaryIdentity | Non
     """Identify an ELF, PE or Mach-O file; ``None`` for anything else.
 
     ``read(offset, length)`` returns file bytes; ``size`` (when known) bounds
-    every read.  Raises :class:`ParseError` for a recognised but malformed file.
+    every read.  Raises :class:`ParseError` for a recognised file with
+    malformed headers.  A malformed ELF note region is skipped (the other note
+    segments and sections are still searched for the build-id), and the note
+    data scanned in total is capped at :data:`MAX_NOTE_BYTES`.
     """
     if not callable(read):
         raise TypeError("read must be callable")
@@ -189,6 +195,24 @@ def _elf_identity(source: _Source) -> BinaryIdentity:
     header.skip(2)  # e_ehsize
     phentsize, phnum, shentsize, shnum = header.u16(), header.u16(), header.u16(), header.u16()
     info = ElfHeaderInfo(bits, little, ident[7], ident[8], e_type, machine, flags)
+    scanned = Budget(MAX_NOTE_BYTES, "ELF note data")
+    visited: set[tuple[int, int, int]] = set()
+
+    def notes(offset: int, size: int, align: int, what: str) -> bytes | None:
+        """The build-id in one note region (``None`` if absent, already scanned or malformed)."""
+        alignment = 8 if align == 8 else 4
+        key = (offset, size, alignment)
+        if key in visited:
+            return None  # the same bytes with the same alignment were already scanned
+        visited.add(key)
+        if size > MAX_READ:
+            return None  # a corrupt size: skip this region
+        scanned.spend(size, offset)  # outside the try: exceeding the budget still raises, before any fetch
+        try:
+            return _parse_notes(source.get(offset, size, what), little, alignment)
+        except ParseError:
+            return None  # a malformed note region: try the next segment or section
+
     build_id = None
     if phoff and phnum:
         if phnum > MAX_PROGRAM_HEADERS or phentsize < (32 if bits == 32 else 56):
@@ -211,7 +235,7 @@ def _elf_identity(source: _Source) -> BinaryIdentity:
                 table.skip(8)  # p_memsz
                 align = table.u64()
             if p_type == PT_NOTE and filesz:
-                build_id = _parse_notes(source.get(offset, filesz, "note segment"), little, 8 if align == 8 else 4)
+                build_id = notes(offset, filesz, align, "note segment")
                 if build_id is not None:
                     break
     if build_id is None and shoff and shnum:
@@ -233,7 +257,7 @@ def _elf_identity(source: _Source) -> BinaryIdentity:
                 table.skip(8)
                 align = table.u64()
             if sh_type == SHT_NOTE and size:
-                build_id = _parse_notes(source.get(offset, size, "note section"), little, 8 if align == 8 else 4)
+                build_id = notes(offset, size, align, "note section")
                 if build_id is not None:
                     break
     return BinaryIdentity("elf", build_id, build_id, info)

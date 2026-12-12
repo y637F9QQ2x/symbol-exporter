@@ -9,8 +9,19 @@ import pytest
 from symbol_exporter.core import dwarf_reader
 from symbol_exporter.core.byte_reader import encode_sleb128, encode_uleb128
 from symbol_exporter.core.dwarf_reader import parse_debug_info, summarize_units
+from symbol_exporter.core.dwarf_writer import write_dwarf
 from symbol_exporter.core.errors import ParseError
-from symbol_exporter.core.models import Enumerator, Member, TypeEncoding, TypeInfo
+from symbol_exporter.core.models import (
+    Enumerator,
+    Member,
+    Symbol,
+    SymbolKind,
+    TypeEncoding,
+    TypeInfo,
+    normalize_symbols,
+    normalize_types,
+)
+from symbol_exporter.core.symbol_reader import read_symbol_file
 
 # DWARF constants as literals
 CU, BASE, POINTER, TYPEDEF, SUBPROGRAM, VARIABLE, NAMESPACE, STRUCT, CLASS, MEMBER = (
@@ -76,10 +87,10 @@ class Unit:
     def end(self) -> None:
         self.body.append(0)
 
-    def units(self):
+    def units(self, address_size: int = 8):
         for position, label in self.patches:
             self.body[position:position + 4] = struct.pack("<I", self.labels[label])
-        info = struct.pack("<IHIB", 7 + len(self.body), 4, 0, 8) + bytes(self.body)
+        info = struct.pack("<IHIB", 7 + len(self.body), 4, 0, address_size) + bytes(self.body)
         return parse_debug_info(info, bytes(self.abbrev) + b"\x00")
 
 
@@ -120,6 +131,55 @@ def test_range_list_entry_cap(monkeypatch):
     unit.end()
     with pytest.raises(ParseError, match="more than 2 entries"):
         summarize_units(unit.units(), ranges=struct.pack("<QQ", 1, 2) * 3 + bytes(16))
+
+
+def _shared_range_list_unit(offsets):
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    for index, offset in enumerate(offsets):
+        unit.die(SUBPROGRAM, [(NAME, STRING, f"f{index}"), (RANGES, SEC_OFFSET, offset)])
+    unit.end()
+    return unit.units(address_size=1)
+
+
+def test_range_lists_shared_by_many_subprograms_have_one_budget():
+    """One long list (1-byte addresses) shared by many subprograms used to be decoded again for each of them."""
+    ranges = bytes([1, 2]) * 65_535 + bytes(2)  # 65,535 (1, 2) pairs and the terminator
+    with pytest.raises(ParseError, match="range list entries exceed the safety budget") as shared:
+        summarize_units(_shared_range_list_unit([0] * 50), ranges=ranges)
+    assert not shared.value.internal
+    # Offsets into the middle of the list defeat the cache, but not the budget.
+    with pytest.raises(ParseError, match="range list entries exceed the safety budget") as inner:
+        summarize_units(_shared_range_list_unit(range(0, 200, 2)), ranges=ranges)
+    assert not inner.value.internal
+    # A few subprograms sharing the list stay within the budget; the list is decoded once and reused.
+    functions = summarize_units(_shared_range_list_unit([0, 0]), ranges=ranges).functions
+    assert len(functions) == 2 and functions[0].ranges is functions[1].ranges
+    assert len(functions[0].ranges) == 65_535 and functions[0].ranges[0] == (1, 2)
+
+
+def test_split_functions_round_trip_with_the_range_budget():
+    split = [Symbol("split", 0x2000, 0x10, SymbolKind.FUNC, ranges=((0x1000, 0x1010), (0x2000, 0x2010),
+                                                                     (0x3000, 0x3040))),
+             Symbol("other", 0x5000, 0x20, SymbolKind.FUNC, ranges=((0x5000, 0x5020), (0x6000, 0x6008)))]
+    result = read_symbol_file(write_dwarf(split, [], "x86_64", 0x400000), 0x400000)
+    by_name = {symbol.name: symbol for symbol in result.symbols}
+    assert by_name["split"].ranges == split[0].ranges and by_name["other"].ranges == split[1].ranges
+
+
+def test_function_types_whose_parameter_types_are_written_after_them_round_trip():
+    """``int(int*, int**)`` is written before ``int*``: resolving it must not mistake a sibling for a cycle."""
+    types = [TypeInfo("int", 4, TypeEncoding.SIGNED),
+             TypeInfo("int*", 8, TypeEncoding.POINTER, "int"),
+             TypeInfo("int**", 8, TypeEncoding.POINTER, "int*"),
+             TypeInfo("int(int*, int**)", 0, TypeEncoding.FUNCTION, "int", params=("int*", "int**")),
+             TypeInfo("int(int*, int**)*", 8, TypeEncoding.POINTER, "int(int*, int**)")]
+    symbols = [Symbol("handler", 0x4000, 8, SymbolKind.OBJECT, "int(int*, int**)*"),
+               Symbol("dispatch", 0x1000, 0x10, SymbolKind.FUNC, "int")]
+    result = read_symbol_file(write_dwarf(symbols, types, "x86_64", 0x400000), 0x400000)
+    assert result.types == normalize_types(types)
+    assert result.symbols == normalize_symbols(symbols)
+    assert {symbol.name: symbol.type_name for symbol in result.symbols}["handler"] == "int(int*, int**)*"
 
 
 def test_scopes_declarations_linkage_and_flags():

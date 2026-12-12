@@ -134,17 +134,26 @@ class SectionIndex:
         return None if position is None else self.sections[position]
 
 
-def _unique(name: str, used: set[str]) -> str:
+def _unique(name: str, used: set[str], counters: dict[str, int]) -> str:
+    """``name``, or the first free ``name.N`` (``counters`` remembers the last ``N`` taken per name).
+
+    The base is shortened rather than the suffixed string, so the suffix is
+    never cut off: a name already at the length limit still gets distinct
+    candidates.  ``used`` only grows, so resuming at the remembered number
+    finds the same first free ``N`` as counting from 1.
+    """
     if name not in used:
         used.add(name)
         return name
-    counter = 1
+    number = counters.get(name, 0)
     while True:
-        candidate = f"{name}.{counter}"[:_MAX_SECTION_NAME]
+        number += 1
+        suffix = f".{number}"
+        candidate = name[:_MAX_SECTION_NAME - len(suffix)] + suffix
         if candidate not in used:
+            counters[name] = number
             used.add(candidate)
             return candidate
-        counter += 1
 
 
 def _clean_real(sections: Iterable[Section]) -> list[Section]:
@@ -158,6 +167,7 @@ def _clean_real(sections: Iterable[Section]) -> list[Section]:
     items.sort(key=lambda item: (item.overlay, item.start, -item.end, item.name, item.kind.value, item.synthetic))
     result: list[Section] = []
     used: set[str] = set()
+    counters: dict[str, int] = {}
     overlays: list[Section] = []
     for section in items:
         if section.overlay:
@@ -168,23 +178,30 @@ def _clean_real(sections: Iterable[Section]) -> list[Section]:
             start = result[-1].end  # clip the overlap away; drop sections contained in earlier ones
         if start >= section.end:
             continue
-        name = _unique(section.name, used)
+        name = _unique(section.name, used, counters)
         result.append(Section(name, start, section.end, section.kind, section.synthetic))
     # An overlay keeps only the gap that begins at its own start, up to the next section.  When another
     # section already covers its start, the overlay is shadowed: the addresses it spans belong to the
     # sections there (a .tbss template's range is reused by .init_array, .fini_array, ...), so any hole
     # left further on (alignment padding, the space past those sections) is not the overlay's and is
     # left to the synthetic gap sections instead of attributing its symbols to the overlay.
+    # Overlays come in ascending start order, so of the overlays placed so far only the last one can
+    # contain this start, and the next section above it is always a real one: one index over the real
+    # sections serves every overlay.
+    real = result
+    index = SectionIndex(real)
+    placed: list[Section] = []
+    last_end = -1
     for section in overlays:
-        index = SectionIndex(result)
         start = section.start
-        if index.index_of(start) is not None:
+        if index.index_of(start) is not None or start < last_end:
             continue
         following = bisect.bisect_right(index._starts, start)
-        end = min(section.end, result[following].start) if following < len(result) else section.end
-        name = _unique(section.name, used)
-        result.insert(following, Section(name, start, end, section.kind, section.synthetic, True))
-    return result
+        end = min(section.end, real[following].start) if following < len(real) else section.end
+        name = _unique(section.name, used, counters)
+        placed.append(Section(name, start, end, section.kind, section.synthetic, True))
+        last_end = end
+    return sorted(real + placed, key=lambda item: item.start)
 
 
 def _points(symbols: Iterable[Symbol]) -> list[tuple[int, int, bool]]:
@@ -230,6 +247,7 @@ def plan_sections(symbols: Iterable[Symbol], sections: Iterable[Section] = ()) -
     real = _clean_real(sections)
     index = SectionIndex(real)
     used = {section.name for section in real}
+    counters: dict[str, int] = {}
     outside: dict[int, list[tuple[int, int, bool]]] = {}
     for start, end, code in _points(symbols):
         if index.index_of(start) is not None:
@@ -249,7 +267,7 @@ def plan_sections(symbols: Iterable[Symbol], sections: Iterable[Section] = ()) -
         synthetic = merged
     created = []
     for start, end, code in sorted(synthetic):
-        name = _unique(".text" if code else ".data", used)
+        name = _unique(".text" if code else ".data", used, counters)
         created.append(Section(name, start, end, SectionKind.CODE if code else SectionKind.DATA, True))
     result = sorted(real + created, key=lambda item: item.start)
     if len(result) > MAX_SECTIONS:

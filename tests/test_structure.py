@@ -22,7 +22,10 @@ FORBIDDEN_MODULES = {
     "requests", "ctypes", "pickle", "marshal", "shelve", "multiprocessing", "webbrowser", "asyncio",
 }
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
-FORBIDDEN_OS_CALLS = {"system", "popen", "execv", "execve", "execl", "spawnl", "spawnv", "startfile", "fork"}
+DANGEROUS_OS = {"system", "popen", "startfile", "fork", "forkpty", "remove", "unlink", "rmdir", "removedirs"}
+DANGEROUS_OS_PREFIXES = ("spawn", "exec", "posix_spawn")
+#: The one function allowed to delete files: those its own write_files_atomic call created.
+DELETE_ALLOWED = {(os.path.join(PACKAGE, "bn_adapter.py"), "_discard_own_file")}
 
 
 def _python_files(base):
@@ -73,9 +76,11 @@ def test_entry_point_contract():
     assert text == (
         "try:\n"
         f"    from .{PACKAGE_DIR}.plugin import register as _r\n"
+        "\n"
         "    _r()\n"
-        "except ImportError:\n"
-        "    pass\n"
+        "except ImportError as _exc:\n"
+        '    if __package__ and (_exc.name or "").partition(".")[0] != "binaryninja":\n'
+        "        raise\n"
     )
 
 
@@ -125,6 +130,47 @@ def test_package_imports_are_relative(path):
         assert top in sys.stdlib_module_names or top in ("__future__", "binaryninja"), (path, module)
 
 
+def _functions_with_calls(tree):
+    """``(function name, call)`` for every call inside a function (a call in a nested function counts for both)."""
+    for function in [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        for node in ast.walk(function):
+            if isinstance(node, ast.Call):
+                yield function.name, node
+
+
+def _dangerous_os(name):
+    return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
+
+
+def _os_attribute(call):
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
+        return func.attr
+    return None
+
+
+def _process_and_delete_violations(tree, path):
+    """Process starts and file deletions in ``tree``; only ``os.remove`` inside an allowlisted function passes."""
+    allowed = {id(call) for name, call in _functions_with_calls(tree)
+               if (path, name) in DELETE_ALLOWED and _os_attribute(call) == "remove"}
+    problems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "os" and not node.level:
+            problems += [f"line {node.lineno}: from os import {alias.name}" for alias in node.names
+                         if _dangerous_os(alias.name)]
+        if not isinstance(node, ast.Call):
+            continue
+        attribute = _os_attribute(node)
+        if attribute is not None and _dangerous_os(attribute) and id(node) not in allowed:
+            problems.append(f"line {node.lineno}: os.{attribute}")
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in ("unlink", "rmtree"):
+            problems.append(f"line {node.lineno}: .{func.attr}()")
+        if isinstance(func, ast.Name) and func.id == "rmtree":
+            problems.append(f"line {node.lineno}: rmtree()")
+    return problems
+
+
 @pytest.mark.parametrize("path", PACKAGE_FILES + [os.path.join(ROOT, "__init__.py")], ids=os.path.basename)
 def test_no_dynamic_code_execution_network_or_processes(path):
     tree = _parse(path)
@@ -136,10 +182,36 @@ def test_no_dynamic_code_execution_network_or_processes(path):
             if isinstance(node.func, ast.Name):
                 assert node.func.id not in FORBIDDEN_CALLS, (path, node.lineno)
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                if node.func.value.id == "os":
-                    assert node.func.attr not in FORBIDDEN_OS_CALLS, (path, node.lineno)
                 if node.func.value.id == "importlib":
                     assert node.func.attr != "import_module", (path, node.lineno)
+    assert _process_and_delete_violations(tree, path) == [], path
+
+
+def test_the_deletion_rule_rejects_deletions_outside_the_allowlisted_helper():
+    allowed_path, allowed_name = next(iter(DELETE_ALLOWED))
+    other_path = os.path.join(PACKAGE, "plugin.py")
+
+    def violations(source, path=allowed_path):
+        return _process_and_delete_violations(ast.parse(source), path)
+
+    assert violations(f"import os\ndef {allowed_name}(p):\n    os.remove(p)\n") == []
+    for source in (
+        "import os\ndef helper(p):\n    os.unlink(p)\n",
+        "import os\ndef helper(p):\n    os.remove(p)\n",
+        f"import os\ndef {allowed_name}(p):\n    os.unlink(p)\n",
+        f"import os\ndef {allowed_name}(p):\n    os.rmdir(p)\n",
+        "import os\nos.remove('x')\n",
+        "import os\ndef run():\n    os.spawnlp(0, 'x')\n",
+        "import os\ndef run():\n    os.posix_spawn('x', [], {})\n",
+        "import os\ndef run():\n    os.execvp('x', [])\n",
+        "import os\ndef run():\n    os.forkpty()\n",
+        "def helper(path):\n    path.unlink()\n",
+        "import shutil\ndef helper(path):\n    shutil.rmtree(path)\n",
+        "from shutil import rmtree\ndef helper(path):\n    rmtree(path)\n",
+        "from os import remove\n",
+    ):
+        assert violations(source), source
+    assert violations(f"import os\ndef {allowed_name}(p):\n    os.remove(p)\n", other_path)  # wrong module
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=os.path.basename)
@@ -189,9 +261,51 @@ def test_readme_documents_every_command_setting_and_architecture():
 
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
         readme = handle.read()
+    assert "## Installation" in readme
     for name, _, _ in plugin.COMMANDS:
         assert name in readme, name
-    for key, _ in plugin.SETTINGS:
+        assert f"Plugins > Symbol Exporter > {name}" in readme, name
+    for key, properties in plugin.SETTINGS:
         assert f"`{key}`" in readme, key
+        assert properties["title"] in readme, key
     for arch in supported_architectures():
         assert f"`{arch}`" in readme, arch
+
+
+#: Projects the README's "Prior art" section credits (with their licenses).
+PRIOR_ART = ("DWARF Export", "Vector 35", "syms2elf", "dwarfexport", "ghidra2dwarf", "decomp2dbg", "ret-sync",
+             "Create MAP file", "Hex-Rays")
+
+
+def _readme_text():
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _readme_section(text, heading):
+    start = text.index(f"\n## {heading}\n")
+    end = text.find("\n## ", start + 1)
+    return text[start:] if end == -1 else text[start:end]
+
+
+def test_readme_credits_prior_art():
+    readme = _readme_text()
+    assert readme.index("## Limitations") < readme.index("## Prior art") < readme.index("## Development")
+    section = _readme_section(readme, "Prior art")
+    for name in PRIOR_ART:
+        assert name in section, name
+    for license_name in ("GPL-3.0", "LGPL-2.1", "MIT", "BSD-2-Clause", "Apache-2.0", "commercial"):
+        assert license_name in section, license_name
+    flat = " ".join(section.split())  # sentences wrap across lines
+    assert "No code from these projects is used; this implementation follows the public" in flat
+    assert "not affiliated with or endorsed by Vector 35, Hex-Rays or the authors of the projects above" in flat
+    words = {word.strip(".,;:()*`").lower() for word in section.split()}
+    assert not words & {"first", "only", "best", "better", "faster", "superior", "unique"}, words
+
+
+def test_readme_license_footer_without_a_byline():
+    readme = _readme_text()
+    assert readme.endswith("MIT, see [LICENSE](LICENSE).\n")
+    license_section = " ".join(_readme_section(readme, "License").split())
+    assert "Vector35/sample_plugin" in license_section and "(MIT license)" in license_section
+    assert "Kazuma Matsumoto" not in readme

@@ -67,7 +67,7 @@ EXPECTED_LLDB_UUID = """\
 # Symbols: 3 (2 functions, 1 data object)
 #
 # Run it with 'command source <this file>' once the module is loaded (launch or attach first).
-# LLDB attaches the symbol file to the module whose UUID is 3A948121-747C-B385, wherever it is loaded.
+# LLDB attaches the symbol file to the module whose UUID is 01234567-89AB-CDEF, wherever it is loaded.
 target symbols add "/tmp/target.sym.elf"
 # If LLDB reports that the symbol file matches no module, load it as a
 # separate module instead with these two commands:
@@ -107,7 +107,7 @@ def test_lldb_script_known_answer():
 
 def test_lldb_script_with_a_module_uuid():
     text = lldb_script(SYMBOLS, 0x555555554000, symbol_file="/tmp/target.sym.elf", file_base=0x400000,
-                       uuid="3A948121-747C-B385")
+                       uuid="01234567-89AB-CDEF")
     assert text == EXPECTED_LLDB_UUID
     assert check_script(text, "lldb").symbol_files == ("/tmp/target.sym.elf",)
     fallback = check_script(uncomment_fallback(text), "lldb")
@@ -167,8 +167,8 @@ def test_labels_are_not_verified():
 @pytest.mark.parametrize(
     "path",
     [
-        r"C:\Users\analyst\My Symbols\target.sym.elf",
-        "/home/user/with space/a.elf",
+        r"D:\Analysis\My Symbols\target.sym.elf",
+        "/opt/symbols/with space/a.elf",
         'quote"inside.elf',
         "double\\\\backslash.elf",
         "-starts-with-dash.elf",
@@ -371,13 +371,38 @@ def test_checker_input_limits(monkeypatch):
     with pytest.raises(ExportError):
         check_script("info symbol 0x1\n", "kd")
     with pytest.raises(ParseError, match="longer than"):
-        check_script("info symbol 0x" + "1" * 70000 + "\n", "gdb")
+        check_script("info symbol 0x" + "1" * (script_gen.MAX_LINE_CHARS + 1) + "\n", "gdb")
     monkeypatch.setattr(script_gen, "MAX_SCRIPT_LINES", 3)
     with pytest.raises(ParseError, match="more than 3 lines"):
         check_script("\n" * 5, "gdb")
     monkeypatch.setattr(script_gen, "MAX_SCRIPT_CHARS", 10)
     with pytest.raises(ParseError, match="longer than 10 characters"):
         check_script("info symbol 0x1\n", "gdb")
+
+
+def test_the_line_limit_covers_the_longest_generated_line():
+    """``add-symbol-file`` lists every section on one line; the checker must accept it for the largest layout."""
+    from symbol_exporter.core.layout import MAX_SECTIONS
+
+    per_section = len(" -s ") + 128 + len(" $sym_base+0x") + 16
+    path = 2 + 2 * script_gen.MAX_PATH_CHARS  # quoted, every character escaped
+    assert len("add-symbol-file ") + path + MAX_SECTIONS * per_section <= script_gen.MAX_LINE_CHARS
+    assert script_gen.MAX_LINE_CHARS < script_gen.MAX_SCRIPT_CHARS
+
+
+def test_gdb_script_with_thousands_of_sections_passes_its_own_check():
+    """About 1,500 sections used to overflow the 64 KiB line limit and abort the whole bundle."""
+    count = 3000
+    sections = [Section(f".s{index:04d}_" + "x" * 94, index * 0x100, index * 0x100 + 0x80, SectionKind.CODE)
+                for index in range(count)]
+    symbols = [Symbol(f"f{index}", index * 0x100, 4) for index in range(0, count, 100)]
+    text = gdb_script(symbols, 0x400000, symbol_file="/tmp/big.sym.elf", sections=sections)
+    line = next(line for line in text.splitlines() if line.startswith("add-symbol-file"))
+    assert len(line) > 65536
+    check = check_script(text, "gdb")
+    names = [section.name for section in sections]
+    assert [name for name, _ in check.sections] == names  # no .text: the first one is also passed positionally
+    assert check.addresses[0] == 0x400000 and dict(check.sections)[names[-1]] == 0x400000 + (count - 1) * 0x100
 
 
 def test_checker_evaluates_variables_and_expressions():
@@ -417,7 +442,7 @@ EXPECTED_LLDB_PE = """\
 # Symbols: 3 (2 functions, 1 data object)
 #
 # Run it with 'command source <this file>' once the module is loaded (launch or attach first).
-# The module has the UUID 3A948121-747C-B385-E78F-A83B9DAE2A69-00000001, but it is not an ELF file:
+# The module has the UUID 01234567-89AB-CDEF-0011-223344556677-00000001, but it is not an ELF file:
 # 'target symbols add' would attach only the DWARF part of the symbol file to it (symbols
 # that exist only in the ELF symbol table stay invisible, and a file without DWARF matches
 # no module), so the file is loaded as a separate module.
@@ -434,7 +459,7 @@ image lookup --address 0x7ff600003000
 
 def test_lldb_script_for_a_pe_module_loads_a_separate_module():
     text = lldb_script(SYMBOLS, 0x7FF600000000, symbol_file=r"C:\sym\app.sym.elf", file_base=0x140000000,
-                       uuid="3A948121-747C-B385-E78F-A83B9DAE2A69-00000001", elf_module=False)
+                       uuid="01234567-89AB-CDEF-0011-223344556677-00000001", elf_module=False)
     assert text == EXPECTED_LLDB_PE
     check = check_script(text, "lldb")
     assert [command.words[:3] for command in check.commands[:2]] == [("target", "modules", "add"),

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import struct
+import time
 
 import pytest
 
@@ -188,3 +190,91 @@ def test_unmatched_symbols_and_unrepresentable_dwarf_details():
     entry = symbol_reader.DwarfVariable("v", 0x10, "int", None, ("",))
     assert symbol_reader._merge_variable(Symbol("v", 0x10, 4, OBJECT), entry).type_name == "int"
     assert read_symbol_file(write_dwarf(variable, [TypeInfo("int", 4, TypeEncoding.SIGNED)], "x86")).symbols[0].scope
+
+
+# -- many symbols and DWARF entries at one address ----------------------------------------------------------
+
+INT = TypeInfo("int", 4, TypeEncoding.SIGNED)
+
+
+def test_many_entries_at_one_address_are_matched_in_linear_time():
+    """Matching used to rescan every candidate at the address for every symbol (quadratic)."""
+    symbols = [Symbol(f"v{index}", 0x4000, 4, OBJECT, "int") for index in range(20_000)]
+    data = write_dwarf(symbols, [INT], "x86_64")
+    started = time.monotonic()
+    result = read_symbol_file(data)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert len(result.symbols) == 20_000 and all(symbol.type_name == "int" for symbol in result.symbols)
+    assert result.symbols == normalize_symbols(symbols)
+
+
+def _old_symbols(data: bytes, base: int = 0):
+    """The symbols as the reader matched them before the candidate index (rescanning all candidates)."""
+    from symbol_exporter.core import symbol_reader as sr
+
+    image = sr._read_elf(data)
+    symbols = sr.symbols_from_elf(image, base, labels=True)
+    units = sr._parse_debug_info(sr._section_data(image, ".debug_info"), sr._section_data(image, ".debug_abbrev"),
+                                 image.little_endian, sr._section_data(image, ".debug_str"))
+    summary = sr._summarize(units, sr._section_data(image, ".debug_ranges") or b"")
+    tables = {True: {}, False: {}}
+    for function in summary.functions:
+        tables[True].setdefault(function.low_pc, []).append(function)
+    for variable in summary.variables:
+        tables[False].setdefault(variable.address, []).append(variable)
+
+    def pick(candidates, symbol, used):
+        free = [entry for entry in candidates if id(entry) not in used]
+        for key in ("linkage_name", "qualified_name", "name"):
+            for entry in free:
+                if getattr(entry, key) == symbol.name:
+                    return entry
+        return None
+
+    def merge(symbol, entry):
+        return (sr._merge_function(symbol, entry, base) if symbol.kind is FUNC else sr._merge_variable(symbol, entry))
+
+    merged, used, unmatched = list(symbols), set(), []
+    for position, symbol in enumerate(symbols):
+        if symbol.kind is SymbolKind.LABEL:
+            continue
+        entry = pick(tables[symbol.kind is FUNC].get(base + symbol.addr, []), symbol, used)
+        if entry is None:
+            unmatched.append(position)
+            continue
+        used.add(id(entry))
+        merged[position] = merge(symbol, entry)
+    for position in unmatched:
+        symbol = symbols[position]
+        free = [entry for entry in tables[symbol.kind is FUNC].get(base + symbol.addr, []) if id(entry) not in used]
+        if len(free) == 1:
+            used.add(id(free[0]))
+            merged[position] = merge(symbol, free[0])
+        elif symbol.kind is FUNC:
+            merged[position] = dataclasses.replace(symbol, symtab_only=True)
+    return normalize_symbols(merged)
+
+
+@pytest.mark.parametrize(
+    "dwarf_names, elf_names, kind",
+    [
+        (["v0", "v1", "v2", "v3", "v4"], ["v0", "w1", "v2", "w3", "w4"], OBJECT),  # three left over: none matched
+        (["v0", "v1", "v2", "v3", "v4"], ["v0", "v1", "v2", "v3", "z"], OBJECT),  # one left over: matched by address
+        (["f0", "f1", "f2", "f3", "f4"], ["f0", "f1", "g", "f3", "f4"], FUNC),
+        (["f0", "f1", "f2", "f3", "f4"], ["f4", "a", "b", "f0", "c"], FUNC),  # aliases become symtab_only
+        (["f0", "f1"], ["f0", "f1", "f0x", "f1x", "f2x"], FUNC),
+    ],
+)
+def test_matching_by_address_is_unchanged_with_mismatched_names(dwarf_names, elf_names, kind):
+    from symbol_exporter.core.dwarf_writer import debug_sections
+
+    dwarf_symbols = [Symbol(name, 0x10, 4, kind, "int") for name in dwarf_names]
+    dwarf_symbols.append(Symbol("_ZN2ns5otherE", 0x10, 4, kind, "int", scope=("ns",), debug_name="other",
+                                linkage_name="_ZN2ns5otherE"))
+    elf_symbols = [Symbol(name, 0x10, 4, kind) for name in elf_names] + [Symbol("ns::other", 0x10, 4, kind)]
+    debug = debug_sections(dwarf_symbols, [INT], "x86")
+    data = build_elf(normalize_symbols(elf_symbols), resolve_arch("x86"), 0, debug.extra_sections())
+    result = read_symbol_file(data)
+    assert result.symbols == _old_symbols(data)
+    by_name = {symbol.name: symbol for symbol in result.symbols}
+    assert by_name["ns::other"].scope == ("ns",) and by_name["ns::other"].type_name == "int"

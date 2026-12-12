@@ -1,6 +1,8 @@
+# Symbol Exporter is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
 [project]
 name = "symbol-exporter"
-version = "1.0.0"
+version = "1.0.1"
 description = "Export names and types as ELF/DWARF symbols"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,5 +16,6 @@ source = ["symbol_exporter/core"]
 branch = true
 
 [tool.coverage.report]
+include = ["symbol_exporter/core/*"]
 fail_under = 90
 show_missing = true

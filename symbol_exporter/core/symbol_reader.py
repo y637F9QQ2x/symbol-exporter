@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections import deque
 from dataclasses import dataclass
 
 from . import elf_format as ef
@@ -52,14 +53,48 @@ def _section_data(image: ElfImage, name: str) -> bytes | None:
     return section.data
 
 
-def _pick(candidates: list, symbol: Symbol, used: set[int]):
-    """The DWARF entry at the symbol's address that names it (by linkage, qualified or plain name)."""
-    free = [entry for entry in candidates if id(entry) not in used]
-    for key in ("linkage_name", "qualified_name", "name"):
-        for entry in free:
-            if getattr(entry, key) == symbol.name:
-                return entry
-    return None
+_NAME_KEYS = ("linkage_name", "qualified_name", "name")
+
+
+class _Candidates:
+    """The DWARF entries at one address, indexed by each of their names.
+
+    ``free`` counts the entries not yet matched to a symbol; matched entries
+    are dropped from the front of the name queues lazily, so every entry is
+    looked at a bounded number of times however many share the address.
+    """
+
+    __slots__ = ("entries", "free", "_index")
+
+    def __init__(self, entries: list) -> None:
+        self.entries = entries
+        self.free = len(entries)
+        self._index: dict[str, dict[str, deque]] = {key: {} for key in _NAME_KEYS}
+        for entry in entries:
+            for key in _NAME_KEYS:
+                value = getattr(entry, key)
+                if value is not None:
+                    self._index[key].setdefault(value, deque()).append(entry)
+
+    def pick(self, name: str, used: set[int]):
+        """The first free entry, in candidate order, whose linkage, qualified or plain name is ``name``."""
+        for key in _NAME_KEYS:
+            queue = self._index[key].get(name)
+            while queue and id(queue[0]) in used:
+                queue.popleft()
+            if queue:
+                return queue[0]
+        return None
+
+    def take(self, entry, used: set[int]) -> None:
+        used.add(id(entry))
+        self.free -= 1
+
+    def only_free(self, used: set[int]):
+        """The single unmatched entry, or ``None`` when none or several are left."""
+        if self.free != 1:
+            return None
+        return next(entry for entry in self.entries if id(entry) not in used)
 
 
 def _merge_function(symbol: Symbol, entry: DwarfFunction, base: int) -> Symbol:
@@ -103,26 +138,36 @@ def _read_symbol_file(buf: bytes, base: int) -> SymbolFile:
     merged: list[Symbol | None] = list(symbols)
     used: set[int] = set()
     unmatched: list[int] = []
+    indexed: dict[tuple[bool, int], _Candidates | None] = {}
+
+    def candidates_of(symbol: Symbol) -> _Candidates | None:
+        """The DWARF entries at the symbol's address (indexed once per table and address)."""
+        is_function = symbol.kind is SymbolKind.FUNC
+        key = (is_function, base + symbol.addr)
+        if key not in indexed:
+            entries = (functions if is_function else variables).get(key[1])
+            indexed[key] = _Candidates(entries) if entries else None
+        return indexed[key]
+
     for position, symbol in enumerate(symbols):
         if symbol.kind is SymbolKind.LABEL:
             continue
-        table = functions if symbol.kind is SymbolKind.FUNC else variables
-        candidates = table.get(base + symbol.addr, [])
-        entry = _pick(candidates, symbol, used)
+        candidates = candidates_of(symbol)
+        entry = candidates.pick(symbol.name, used) if candidates is not None else None
         if entry is None:
             unmatched.append(position)
             continue
-        used.add(id(entry))
+        candidates.take(entry, used)  # type: ignore[union-attr]
         merged[position] = (_merge_function(symbol, entry, base) if symbol.kind is SymbolKind.FUNC
                             else _merge_variable(symbol, entry))
     for position in unmatched:
         symbol = symbols[position]
-        table = functions if symbol.kind is SymbolKind.FUNC else variables
-        free = [entry for entry in table.get(base + symbol.addr, []) if id(entry) not in used]
-        if len(free) == 1:  # the DWARF entry names it differently (for example a demangled symbol name)
-            used.add(id(free[0]))
-            merged[position] = (_merge_function(symbol, free[0], base) if symbol.kind is SymbolKind.FUNC
-                                else _merge_variable(symbol, free[0]))
+        candidates = candidates_of(symbol)
+        entry = candidates.only_free(used) if candidates is not None else None
+        if entry is not None:  # the DWARF entry names it differently (for example a demangled symbol name)
+            candidates.take(entry, used)  # type: ignore[union-attr]
+            merged[position] = (_merge_function(symbol, entry, base) if symbol.kind is SymbolKind.FUNC
+                                else _merge_variable(symbol, entry))
         elif symbol.kind is SymbolKind.FUNC:
             merged[position] = dataclasses.replace(symbol, symtab_only=True)
     return SymbolFile(image, normalize_symbols(item for item in merged if item is not None), summary.types, units,

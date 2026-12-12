@@ -13,6 +13,7 @@ import sys
 import uuid
 
 import binaryninja as bn
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGE_DIR = next(
@@ -90,6 +91,19 @@ def test_entry_point_swallows_import_error_without_binary_ninja(monkeypatch):
         _unload(name)
 
 
+def test_entry_point_reraises_unrelated_import_errors(monkeypatch):
+    """Only a missing Binary Ninja is tolerated; a broken import inside the plugin must not hide it."""
+    name = "bnplugin_" + uuid.uuid4().hex[:12]
+    monkeypatch.setitem(sys.modules, "json", None)  # makes the plugin's own "import json" raise ImportError
+    try:
+        with pytest.raises(ImportError) as info:
+            _load_entry(name)
+        assert info.value.name == "json"
+        assert bn.PluginCommand.registered == []
+    finally:
+        _unload(name)
+
+
 def test_two_installs_register_independently():
     first, second = ("bnplugin_" + uuid.uuid4().hex[:12] for _ in range(2))
     try:
@@ -99,6 +113,9 @@ def test_two_installs_register_independently():
         assert len(bn.PluginCommand.registered) == 2 * count  # separate module objects, separate flags
         assert sys.modules[f"{first}.{PACKAGE_DIR}.plugin"].register() is False
         assert sys.modules[f"{second}.{PACKAGE_DIR}.plugin"].register() is False
+        # The second install's settings are already registered (Binary Ninja returns False): no warning.
+        assert not any("could not register setting" in text for _, text in bn.LOG)
+        assert set(bn.Settings.schema) == {key for key, _ in sys.modules[f"{first}.{PACKAGE_DIR}.plugin"].SETTINGS}
     finally:
         _unload(first)
         _unload(second)

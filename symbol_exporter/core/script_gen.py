@@ -55,7 +55,10 @@ MAX_VERIFY_LIMIT = 100_000
 MAX_PATH_CHARS = 4096
 MAX_SCRIPT_CHARS = 64 * 1024 * 1024
 MAX_SCRIPT_LINES = 1_000_000
-MAX_LINE_CHARS = 65536
+#: Longest line the checker accepts.  The generators' longest line is the GDB ``add-symbol-file`` command, which
+#: lists every section: at most MAX_SECTIONS * len(" -s <128-char name> $sym_base+0x<16 digits>") plus the quoted
+#: path (up to 2 * MAX_PATH_CHARS + 2 characters), about 10.5 million characters.  GDB has no line limit.
+MAX_LINE_CHARS = 16 * 1024 * 1024
 #: GDB convenience variable that holds the module's runtime base address.
 BASE_VARIABLE = "$sym_base"
 
@@ -388,8 +391,9 @@ class ScriptCheck:
 def tokenize(line: str, dialect: str) -> list[str]:
     """Split one command line into words with the debugger's quoting rules.
 
-    GDB (libiberty ``buildargv``): single quotes are literal, double quotes
-    group, a backslash escapes the next character outside single quotes.
+    These are the checker's own conservative rules for the commands the
+    generators write.  GDB: single quotes are literal, double quotes group,
+    a backslash escapes the next character outside single quotes.
     LLDB: single quotes are literal, inside double quotes only ``\\"`` and
     ``\\\\`` are escapes, a backslash outside quotes escapes the next
     character, and backticks are rejected (LLDB would evaluate them).

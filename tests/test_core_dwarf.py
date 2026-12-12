@@ -1,10 +1,9 @@
 """DWARF writer and reader.
 
 Known answers: a small compile unit, its generated abbreviation table and its
-``.debug_str`` are encoded by hand below from the DWARF 4 constant tables
-(chapter 7), and the reader is checked against the example in DWARF 4
-Appendix D.1 ("Compilation Units and Abbreviations Table Example"),
-including its ``DW_FORM_indirect`` attribute.
+``.debug_str`` are encoded by hand below from the DWARF 4 constant values
+(chapter 7), and the reader is checked against a unit assembled by hand for
+this suite, including a ``DW_FORM_indirect`` attribute.
 """
 
 from __future__ import annotations
@@ -173,53 +172,57 @@ def test_debug_info_known_answer():
     assert [section.name for section in debug.extra_sections()] == [".debug_abbrev", ".debug_info", ".debug_str"]
 
 
-def appendix_d1_sections() -> tuple[bytes, bytes]:
+def hand_assembled_sections() -> tuple[bytes, bytes]:
+    """A small unit written for this suite: inline strings, a 2-byte language and ``DW_FORM_indirect``.
+
+    The abbreviation table also declares a typedef shape that no entry uses.
+    """
     abbrev = bytes([
-        1, TAG_COMPILE_UNIT, 1, AT_NAME, FORM_STRING, AT_PRODUCER, FORM_STRING, AT_COMP_DIR, FORM_STRING,
-        AT_LANGUAGE, FORM_DATA1, AT_LOW_PC, FORM_ADDR, AT_HIGH_PC, FORM_DATA1, AT_STMT_LIST, FORM_INDIRECT, 0, 0,
-        2, TAG_BASE_TYPE, 0, AT_NAME, FORM_STRING, AT_ENCODING, FORM_DATA1, AT_BYTE_SIZE, FORM_DATA1, 0, 0,
-        3, TAG_POINTER, 0, AT_TYPE, FORM_REF4, 0, 0,
+        1, TAG_COMPILE_UNIT, 1, AT_PRODUCER, FORM_STRING, AT_LANGUAGE, FORM_DATA2, AT_NAME, FORM_STRING,
+        AT_COMP_DIR, FORM_STRING, AT_LOW_PC, FORM_ADDR, AT_HIGH_PC, FORM_DATA2, AT_STMT_LIST, FORM_INDIRECT, 0, 0,
+        2, TAG_BASE_TYPE, 0, AT_BYTE_SIZE, FORM_DATA1, AT_ENCODING, FORM_DATA1, AT_NAME, FORM_STRING, 0, 0,
+        3, TAG_POINTER, 0, AT_BYTE_SIZE, FORM_DATA1, AT_TYPE, FORM_REF4, 0, 0,
         4, TAG_TYPEDEF, 0, AT_NAME, FORM_STRING, AT_TYPE, FORM_REF4, 0, 0,
         0,
     ])
     dies = (
-        b"\x01myfile.c\x00Best Compiler Corp, V1.3\x00/home/mydir/src\x00"
-        + b"\x01"  # DW_LANG_C89
-        + struct.pack("<I", 0) + b"\x55"  # low_pc, high_pc
-        + bytes([FORM_DATA4]) + struct.pack("<I", 0)  # stmt_list via DW_FORM_indirect
-        + b"\x02char\x00\x08\x01"  # e1: DW_ATE_unsigned_char, size 1 (offset 73)
-        + b"\x03" + struct.pack("<I", 73)  # e2: pointer to e1
+        b"\x01hand-assembled\x00" + struct.pack("<H", LANG_C99) + b"unit.c\x00/src\x00"  # unit at offset 11
+        + struct.pack("<IH", 0x1000, 0x80)  # low_pc, high_pc (a length)
+        + bytes([FORM_SEC_OFFSET]) + struct.pack("<I", 0x20)  # stmt_list through DW_FORM_indirect
+        + b"\x02\x04\x05int\x00"  # offset 52: 4-byte DW_ATE_signed "int"
+        + b"\x03\x04" + struct.pack("<I", 52)  # offset 59: 4-byte pointer to it
         + b"\x00"
     )
     info = struct.pack("<IHIB", 2 + 4 + 1 + len(dies), 4, 0, 4) + dies
     return abbrev, info
 
 
-def test_reader_parses_dwarf_appendix_d1_example():
-    abbrev, info = appendix_d1_sections()
+def test_reader_parses_a_hand_assembled_unit():
+    abbrev, info = hand_assembled_sections()
     table = parse_abbrev_table(abbrev)
     assert sorted(table) == [1, 2, 3, 4]
     assert table[1] == AbbrevDecl(1, TAG_COMPILE_UNIT, True, (
-        AttrSpec(AT_NAME, FORM_STRING), AttrSpec(AT_PRODUCER, FORM_STRING), AttrSpec(AT_COMP_DIR, FORM_STRING),
-        AttrSpec(AT_LANGUAGE, FORM_DATA1), AttrSpec(AT_LOW_PC, FORM_ADDR), AttrSpec(AT_HIGH_PC, FORM_DATA1),
+        AttrSpec(AT_PRODUCER, FORM_STRING), AttrSpec(AT_LANGUAGE, FORM_DATA2), AttrSpec(AT_NAME, FORM_STRING),
+        AttrSpec(AT_COMP_DIR, FORM_STRING), AttrSpec(AT_LOW_PC, FORM_ADDR), AttrSpec(AT_HIGH_PC, FORM_DATA2),
         AttrSpec(AT_STMT_LIST, FORM_INDIRECT)))
     assert table[4] == AbbrevDecl(4, TAG_TYPEDEF, False, (AttrSpec(AT_NAME, FORM_STRING), AttrSpec(AT_TYPE, FORM_REF4)))
     (unit,) = parse_debug_info(info, abbrev)
     assert (unit.offset, unit.version, unit.offset_size, unit.address_size, unit.abbrev_offset) == (0, 4, 4, 4, 0)
+    assert len(info) == 66
     root = unit.root
     assert root.tag == TAG_COMPILE_UNIT and root.offset == 11
-    assert root.get(AT_NAME) == "myfile.c"
-    assert root.get(AT_PRODUCER) == "Best Compiler Corp, V1.3"
-    assert root.get(AT_COMP_DIR) == "/home/mydir/src"
-    assert (root.get(AT_LANGUAGE), root.get(AT_LOW_PC), root.get(AT_HIGH_PC)) == (1, 0, 0x55)
-    assert root.get(AT_STMT_LIST) == 0 and root.form(AT_STMT_LIST) == FORM_DATA4
-    char, pointer = root.children
-    assert (char.offset, char.tag, char.get(AT_NAME), char.get(AT_ENCODING), char.get(AT_BYTE_SIZE)) == (
-        73, TAG_BASE_TYPE, "char", 8, 1)
-    assert pointer.tag == TAG_POINTER and pointer.get(AT_TYPE) == 73 and not pointer.children
+    assert root.get(AT_NAME) == "unit.c"
+    assert root.get(AT_PRODUCER) == "hand-assembled"
+    assert root.get(AT_COMP_DIR) == "/src"
+    assert (root.get(AT_LANGUAGE), root.get(AT_LOW_PC), root.get(AT_HIGH_PC)) == (LANG_C99, 0x1000, 0x80)
+    assert root.get(AT_STMT_LIST) == 0x20 and root.form(AT_STMT_LIST) == FORM_SEC_OFFSET
+    base, pointer = root.children
+    assert (base.offset, base.tag, base.get(AT_NAME), base.get(AT_ENCODING), base.get(AT_BYTE_SIZE)) == (
+        52, TAG_BASE_TYPE, "int", 5, 4)
+    assert (pointer.offset, pointer.tag, pointer.get(AT_TYPE), pointer.get(AT_BYTE_SIZE)) == (59, TAG_POINTER, 52, 4)
+    assert not pointer.children
     summary = summarize_units([unit])
-    assert summary.types == (TypeInfo("char", 1, TypeEncoding.UNSIGNED_CHAR),
-                             TypeInfo("char*", 4, TypeEncoding.POINTER, "char"))
+    assert summary.types == (TypeInfo("int", 4, TypeEncoding.SIGNED), TypeInfo("int*", 4, TypeEncoding.POINTER, "int"))
     assert summary.functions == () and summary.variables == ()
 
 
@@ -378,8 +381,8 @@ def test_language_detection_and_override():
 
 
 def test_compile_unit_name_and_directory():
-    (unit,) = parsed("x86", cu_name="firmware.bin", comp_dir="/home/user/src")
-    assert unit.root.get(AT_NAME) == "firmware.bin" and unit.root.get(AT_COMP_DIR) == "/home/user/src"
+    (unit,) = parsed("x86", cu_name="firmware.bin", comp_dir="/build/firmware/src")
+    assert unit.root.get(AT_NAME) == "firmware.bin" and unit.root.get(AT_COMP_DIR) == "/build/firmware/src"
     assert not parsed()[0].root.has(AT_COMP_DIR)
     with pytest.raises(ExportError):
         write_dwarf(SYMBOLS, TYPES, "x86", cu_name="")
@@ -702,6 +705,17 @@ def test_reader_budget_for_zero_sized_attributes(monkeypatch):
     wide = single_die_abbrev([FORM_FLAG_PRESENT] * 256)  # 256 attributes that occupy no bytes
     (unit,) = parse_debug_info(unit_bytes(b"\x01" * 2), wide)  # within the fixed slack
     assert len(unit.dies) == 2 and len(unit.dies[0].attrs) == 256
+    # Zero-size attributes are shared objects, not one allocation per attribute and DIE.
+    assert unit.dies[0].attrs[0] is unit.dies[1].attrs[0]
+    assert all(first is second for first, second in zip(unit.dies[0].attrs, unit.dies[1].attrs))
+    assert all(attr.value is True for die in unit.dies for attr in die.attrs)
+    assert len({id(attr) for attr in unit.dies[0].attrs}) == 256  # one object per attribute name
+    constants = single_die_abbrev([0x21, FORM_DATA1, 0x21], implicit=-7)  # implicit_const, data1, implicit_const
+    (unit,) = parse_debug_info(unit_bytes(b"\x01\x05\x01\x06"), constants)
+    first, second = unit.dies
+    assert first.attrs[0] is second.attrs[0] and first.attrs[2] is second.attrs[2]
+    assert [attr.value for attr in first.attrs] == [-7, 5, -7] and [attr.value for attr in second.attrs] == [-7, 6, -7]
+    assert first.attrs[1] is not second.attrs[1]  # values read from the input are not shared
     monkeypatch.setattr(dwarf_reader, "BUDGET_SLACK", 0)
     with pytest.raises(ParseError, match="DIE attributes exceed the safety budget"):
         parse_debug_info(unit_bytes(b"\x01" * 1000), wide)
@@ -732,7 +746,7 @@ def test_reader_budget_for_overlapping_abbreviation_tables(monkeypatch):
 
 
 def test_reader_input_types():
-    abbrev, info = appendix_d1_sections()
+    abbrev, info = hand_assembled_sections()
     assert parse_debug_info(bytearray(info), memoryview(abbrev)) == parse_debug_info(info, abbrev)
     with pytest.raises(TypeError):
         parse_debug_info("info", abbrev)
@@ -900,3 +914,25 @@ def test_summary_validates_types_and_input():
         summarize_units(b"units")
     with pytest.raises(TypeError):
         summarize_units([object()])
+
+
+# -- code at the very top of the address space ---------------------------------------------------------------
+
+
+def test_code_ending_at_the_top_of_the_address_space():
+    """A range ending at 2**32 cannot be written as a DWARF address; it used to leak OverflowError."""
+    from symbol_exporter.core.symbol_reader import read_symbol_file
+
+    symbols = [Symbol("top", 0xFFFFFFF0, 0x10), Symbol("below", 0xFFF00000, 0x10)]  # two compile-unit ranges
+    data = write_dwarf(symbols, [], "x86", 0)
+    result = read_symbol_file(data)
+    assert [(s.name, s.addr, s.size) for s in result.symbols] == [("below", 0xFFF00000, 0x10),
+                                                                 ("top", 0xFFFFFFF0, 0x10)]
+    summary = summary_of(debug_sections(symbols, [], "x86", 0))
+    assert sorted((f.name, f.low_pc, f.size) for f in summary.functions) == [("below", 0xFFF00000, 0x10),
+                                                                            ("top", 0xFFFFFFF0, 0x10)]
+    split = [Symbol("split", 0xFFFFF000, 0x10, ranges=((0xFFF80000, 0xFFF80010), (0xFFFFF000, 1 << 32)))]
+    (function,) = summary_of(debug_sections(split, [], "x86", 0)).functions
+    assert sorted(function.ranges) == [(0xFFF80000, 0xFFF80010), (0xFFFFF000, 0xFFFFFFFF)]  # minus the last byte
+    (symbol,) = [s for s in read_symbol_file(write_dwarf(split, [], "x86", 0)).symbols if s.name == "split"]
+    assert symbol.ranges == ((0xFFF80000, 0xFFF80010), (0xFFFFF000, 0xFFFFFFFF))

@@ -232,8 +232,12 @@ class _Encoder:
         """Append a ``.debug_ranges`` list (entries relative to ``cu_base``); return its ``sec_offset``."""
         offset = len(self.ranges)
         for start, end in ranges:
-            self.ranges += (start - cu_base).to_bytes(self.address_size, self.order)
-            self.ranges += (end - cu_base).to_bytes(self.address_size, self.order)
+            low = start - cu_base
+            # DWARF 2-4 range entries hold addresses, so an exclusive end at the top of the address space
+            # (2**bits) cannot be written: the entry ends one byte early instead.
+            high = min(end - cu_base, self.spec.max_address)
+            self.ranges += low.to_bytes(self.address_size, self.order)
+            self.ranges += high.to_bytes(self.address_size, self.order)
         self.ranges += bytes(2 * self.address_size)
         return self.offset(offset)
 

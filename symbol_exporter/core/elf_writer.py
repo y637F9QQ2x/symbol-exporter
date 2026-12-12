@@ -190,7 +190,9 @@ def build_elf(symbols: Sequence[Symbol], spec: ArchSpec, base: int, extra_sectio
                 note_placed = True
                 continue
             name += "_"
-        elf_sections.append(_Section(name, ef.SHT_NOBITS, flags, addr=start, size=end - start))
+        # sh_size cannot hold 2**bits: a section covering the entire address space loses its last byte (symbols
+        # keep their section index, which comes from the unclipped layout).
+        elf_sections.append(_Section(name, ef.SHT_NOBITS, flags, addr=start, size=min(end - start, max_address)))
     if note is not None and not note_placed:
         elf_sections.append(_Section(BUILD_ID_SECTION, ef.SHT_NOTE, data=note, addralign=4))
     for extra in extra_sections:

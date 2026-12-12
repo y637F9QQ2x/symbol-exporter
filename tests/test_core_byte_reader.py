@@ -1,4 +1,4 @@
-"""ByteReader and LEB128: known answers from the DWARF standard, bounds and caps."""
+"""ByteReader and LEB128: hand-derived known answers, bounds and caps."""
 
 from __future__ import annotations
 
@@ -17,34 +17,32 @@ from symbol_exporter.core.byte_reader import (
 )
 from symbol_exporter.core.errors import ExportError, ParseError, SymbolExporterError, guard_parser
 
-# DWARF 4 standard, section 7.6, Figure 22 ("Examples of unsigned LEB128 encodings")
+# Known answers written for this suite from the LEB128 definition (7 value bits per byte, least
+# significant group first, bit 7 set on every byte but the last; the signed form ends once the rest is
+# the sign extension of bit 6).  Each value sits at a length boundary or exercises every byte position.
 ULEB128_VECTORS = [
-    (2, b"\x02"),
-    (127, b"\x7f"),
-    (128, b"\x80\x01"),
-    (129, b"\x81\x01"),
-    (130, b"\x82\x01"),
-    (12857, b"\xb9\x64"),
-    # Wikipedia "LEB128" article example
-    (624485, b"\xe5\x8e\x26"),
     (0, b"\x00"),
+    (1, b"\x01"),
+    (0x7F, b"\x7f"),  # the largest one-byte value
+    (0x80, b"\x80\x01"),  # the smallest two-byte value
+    (0x3FFF, b"\xff\x7f"),  # the largest two-byte value
+    (0x4000, b"\x80\x80\x01"),  # the smallest three-byte value
+    (0x12345, b"\xc5\xc6\x04"),  # groups 0x45, 0x46, 0x04
+    (0xFFFFFFFF, b"\xff\xff\xff\xff\x0f"),
     ((1 << 64) - 1, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"),
 ]
 
-# DWARF 4 standard, section 7.6, Figure 23 ("Examples of signed LEB128 encodings")
 SLEB128_VECTORS = [
-    (2, b"\x02"),
-    (-2, b"\x7e"),
-    (127, b"\xff\x00"),
-    (-127, b"\x81\x7f"),
-    (128, b"\x80\x01"),
-    (-128, b"\x80\x7f"),
-    (129, b"\x81\x01"),
-    (-129, b"\xff\x7e"),
-    # Wikipedia "LEB128" article example
-    (-123456, b"\xc0\xbb\x78"),
     (0, b"\x00"),
     (-1, b"\x7f"),
+    (63, b"\x3f"),  # the largest one-byte value
+    (64, b"\xc0\x00"),  # bit 6 set: a second byte keeps it positive
+    (-64, b"\x40"),  # the smallest one-byte value
+    (-65, b"\xbf\x7f"),
+    (0x1FFF, b"\xff\x3f"),  # the largest two-byte value
+    (-0x2000, b"\x80\x40"),  # the smallest two-byte value
+    (0x2000, b"\x80\xc0\x00"),
+    (-0x12345, b"\xbb\xb9\x7b"),  # groups 0x3b, 0x39, 0x7b of the two's complement
     ((1 << 63) - 1, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"),
     (-(1 << 63), b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7f"),
 ]

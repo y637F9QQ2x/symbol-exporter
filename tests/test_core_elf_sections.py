@@ -135,3 +135,14 @@ def test_section_ranges_must_fit():
     with pytest.raises(ExportError, match="does not fit a 32-bit ELF file"):
         write_elf_symtab([Symbol("f", 0x10)], "x86", 0, sections=[Section(".big", 0, 1 << 33, SectionKind.CODE)])
     assert ArchSpec("custom", 3, 32, True).osabi == 0
+
+
+@pytest.mark.parametrize("arch, bits", [("x86", 32), ("x86_64", 64)])
+def test_a_section_covering_the_whole_address_space(arch, bits):
+    """sh_size cannot hold 2**bits: such a section loses its last byte instead of failing with struct.error."""
+    flash_section = Section(".flash", 0, 1 << bits, SectionKind.CODE)
+    image = read_elf(write_elf_symtab([Symbol("f", 0x1000, 4)], arch, 0, sections=[flash_section]))
+    flash = image.section(".flash")
+    assert (flash.addr, flash.size, flash.sh_type) == (0, (1 << bits) - 1, SHT_NOBITS)
+    (symbol,) = [s for s in image.symbols if s.name == "f"]
+    assert image.sections[symbol.shndx].name == ".flash"

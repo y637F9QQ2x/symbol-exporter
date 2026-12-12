@@ -348,6 +348,12 @@ TYPE_POOL = [
     TypeInfo("char**", 8, TypeEncoding.POINTER, "char*"),
     TypeInfo("void*", 8, TypeEncoding.POINTER),
     TypeInfo("ghost*", 4, TypeEncoding.POINTER, "ghost"),
+    # A function type whose parameter types sort (and are written) after it, one of them a pointer to the other.
+    TypeInfo("int*", 8, TypeEncoding.POINTER, "int"),
+    TypeInfo("int**", 8, TypeEncoding.POINTER, "int*"),
+    TypeInfo("int(int*, int**)", 0, TypeEncoding.FUNCTION, "int", params=("int*", "int**")),
+    TypeInfo("int(int*, int**)*", 8, TypeEncoding.POINTER, "int(int*, int**)"),
+    TypeInfo("char(char**, ...)", 0, TypeEncoding.FUNCTION, "char", params=("char**",), variadic=True),
 ]
 PATH_ALPHABET = "abc XYZ019_-./\\\"'$#~\u00e9\u5165"
 
@@ -378,14 +384,29 @@ def random_case(rng: random.Random):
     return arch, spec, base, symbols, types
 
 
-def expected_types(types):
+def emitted_names(types):
+    """Names of the types the DWARF writer emits: those whose array element and parameter types exist."""
     names = {info.name for info in types}
+    changed = True
+    while changed:
+        changed = False
+        for info in types:
+            hard = ([info.target] if info.encoding is TypeEncoding.ARRAY else []) + list(info.params)
+            if info.name in names and any(name not in names for name in hard):
+                names.discard(info.name)
+                changed = True
+    return names
+
+
+def expected_types(types):
+    names = emitted_names(types)
     return normalize_types(
-        dataclasses.replace(info, target=info.target if info.target in names else None) for info in types)
+        dataclasses.replace(info, target=info.target if info.target in names else None) for info in types
+        if info.name in names)
 
 
 def expected_symbols(symbols, types):
-    names = {info.name for info in types}
+    names = emitted_names(types)
     return tuple(dataclasses.replace(symbol, type_name=symbol.type_name if symbol.type_name in names else None)
                  for symbol in normalize_symbols(symbols))
 

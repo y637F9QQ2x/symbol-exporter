@@ -632,12 +632,20 @@ def section_layout(symbols: Sequence[Symbol]) -> tuple[SectionRange, ...]:
     return tuple(ranges)
 
 
+#: C0 and C1 control characters, DEL and the bidirectional-text controls, which debuggers print as they are.
+_UNSAFE_NAME_CHARS = re.compile("[\x01-\x1f\x7f-\x9f؜‎‏  ‪-‮⁦-⁩]")
+
+
 def sanitize_name(value: object, max_bytes: int = MAX_NAME_BYTES) -> str | None:
     """Best-effort conversion of an untrusted name into a valid one.
 
     Bytes are decoded as UTF-8 (invalid sequences replaced), NULs removed,
-    lone surrogates replaced and the result truncated to ``max_bytes`` at a
-    character boundary.  Returns ``None`` when nothing printable remains.
+    control characters (C0, DEL, C1) and bidirectional-text controls replaced
+    with ``?`` (GDB and LLDB print names as they are, so escape sequences
+    would reach the terminal), lone surrogates replaced with ``?`` and the
+    result truncated to ``max_bytes`` at a character boundary.  Returns
+    ``None`` when nothing printable remains.  :func:`validate_name` does not
+    apply these replacements: direct callers of the writers keep full control.
     """
     if isinstance(value, (bytes, bytearray)):
         text = bytes(value).decode("utf-8", "replace")
@@ -646,6 +654,7 @@ def sanitize_name(value: object, max_bytes: int = MAX_NAME_BYTES) -> str | None:
     else:
         return None
     text = text.replace("\x00", "")
+    text = _UNSAFE_NAME_CHARS.sub("?", text)
     text = text.encode("utf-8", "replace").decode("utf-8")
     limit = max(1, min(int(max_bytes), MAX_NAME_BYTES))
     encoded = text.encode("utf-8")

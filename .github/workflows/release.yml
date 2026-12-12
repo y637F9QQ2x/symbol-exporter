@@ -1,3 +1,7 @@
+# From Vector 35's sample_plugin (https://github.com/Vector35/sample_plugin,
+# MIT license), which invites plugin authors to copy this file unmodified; it
+# is reproduced below as published, with thanks.
+
 # Cut a new release of this Binary Ninja plugin.
 #
 # Copy this file into your own plugin repository as .github/workflows/release.yml
