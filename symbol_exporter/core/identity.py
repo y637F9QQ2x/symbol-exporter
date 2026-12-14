@@ -128,7 +128,8 @@ def read_identity(read: Reader, size: int | None = None) -> BinaryIdentity | Non
 
     ``read(offset, length)`` returns file bytes; ``size`` (when known) bounds
     every read.  Raises :class:`ParseError` for a recognised file with
-    malformed headers.  A malformed ELF note region is skipped (the other note
+    malformed headers.  An ELF program or section header table that lies
+    outside the file, and a malformed ELF note region, are skipped (the other note
     segments and sections are still searched for the build-id), and the note
     data scanned in total is capped at :data:`MAX_NOTE_BYTES`.
     """
@@ -165,7 +166,8 @@ def _parse_notes(data: bytes, little: bool, alignment: int) -> bytes | None:
     reader = ByteReader(data, little_endian=little)
     while reader.remaining >= 12:
         namesz, descsz, note_type = reader.u32(), reader.u32(), reader.u32()
-        name_padded = (namesz + alignment - 1) // alignment * alignment
+        # gABI/binutils: the descriptor starts at align_up(12 + namesz, alignment) from the note start
+        name_padded = (12 + namesz + alignment - 1) // alignment * alignment - 12
         desc_padded = (descsz + alignment - 1) // alignment * alignment
         if name_padded > reader.remaining:
             raise ParseError("note name extends past its section", reader.pos)
@@ -213,12 +215,19 @@ def _elf_identity(source: _Source) -> BinaryIdentity:
         except ParseError:
             return None  # a malformed note region: try the next segment or section
 
+    def header_table(offset: int, length: int, what: str) -> ByteReader | None:
+        """A header table, or ``None`` when it lies outside the file (the header fields are still kept)."""
+        try:
+            return ByteReader(source.get(offset, length, what), little_endian=little)
+        except ParseError:
+            return None  # e.g. a corrupt e_shoff that the loader ignores
+
     build_id = None
     if phoff and phnum:
         if phnum > MAX_PROGRAM_HEADERS or phentsize < (32 if bits == 32 else 56):
             raise ParseError("unsupported program header table", phoff)
-        table = ByteReader(source.get(phoff, phnum * phentsize, "program headers"), little_endian=little)
-        for index in range(phnum):
+        table = header_table(phoff, phnum * phentsize, "program headers")
+        for index in range(phnum if table is not None else 0):
             table.seek(index * phentsize)
             if bits == 32:
                 p_type, offset = table.u32(), table.u32()
@@ -241,8 +250,8 @@ def _elf_identity(source: _Source) -> BinaryIdentity:
     if build_id is None and shoff and shnum:
         if shnum > MAX_SECTION_HEADERS or shentsize < (40 if bits == 32 else 64):
             raise ParseError("unsupported section header table", shoff)
-        table = ByteReader(source.get(shoff, shnum * shentsize, "section headers"), little_endian=little)
-        for index in range(shnum):
+        table = header_table(shoff, shnum * shentsize, "section headers")
+        for index in range(shnum if table is not None else 0):
             table.seek(index * shentsize)
             table.skip(4)  # sh_name
             sh_type = table.u32()

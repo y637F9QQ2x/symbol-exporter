@@ -344,3 +344,23 @@ def test_definitions_follow_their_specification_to_the_declaration():
     types = {info.name: info for info in summary.types}
     assert set(types) == {"int", "class ns::Cls", "ns::handle"}  # names qualified by their scope
     assert [member.name for member in types["class ns::Cls"].members] == ["a"]  # declarations are not members
+
+
+def test_a_definition_takes_the_empty_scope_of_a_top_level_declaration():
+    """The declaration's scope wins even when it is the top level and the definition sits in a namespace."""
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    unit.die(SUBPROGRAM, [(NAME, STRING, "f"), (EXTERNAL, FLAG_PRESENT, True), (DECLARATION, FLAG_PRESENT, True)],
+             label="f_decl")
+    unit.die(VARIABLE, [(NAME, STRING, "v"), (DECLARATION, FLAG_PRESENT, True)], label="v_decl")
+    unit.die(NAMESPACE, [(NAME, STRING, "N")], children=True)
+    unit.die(SUBPROGRAM, [(SPECIFICATION, REF4, "f_decl"), (LOW_PC, ADDR, 0x1000), (HIGH_PC, DATA4, 0x10)])
+    unit.die(VARIABLE, [(SPECIFICATION, REF4, "v_decl"), (LOCATION, EXPRLOC, b"\x03" + struct.pack("<Q", 0x2000))])
+    unit.die(SUBPROGRAM, [(NAME, STRING, "g"), (LOW_PC, ADDR, 0x1100)])  # its own scope is kept
+    unit.end()  # N
+    unit.end()
+    summary = summarize_units(unit.units())
+    functions = sorted(summary.functions, key=lambda function: function.low_pc)
+    assert [(f.name, f.scope, f.qualified_name) for f in functions] == [("f", (), "f"), ("g", ("N",), "N::g")]
+    (v,) = summary.variables
+    assert (v.name, v.scope, v.qualified_name) == ("v", (), "v")

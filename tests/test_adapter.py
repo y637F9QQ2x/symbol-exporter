@@ -766,6 +766,27 @@ def test_progress_and_cancellation():
         assert seen[-1] == last
 
 
+@pytest.mark.parametrize("symbol_type, what", [("FunctionSymbol", "function symbols"),
+                                               ("LibraryFunctionSymbol", "function symbols"),
+                                               ("LocalLabelSymbol", "labels")])
+def test_symbols_without_functions_and_labels_report_progress_and_cancel(symbol_type, what):
+    """Unanalysed function symbols and labels used to be walked without one progress or cancel check."""
+    bv = make_view()
+    for index in range(600):
+        bv.define_user_symbol(bn.Symbol(getattr(bn.SymbolType, symbol_type), 0x401000 + index * 4, f"s{index}"))
+    options = ExportOptions(include_local_labels=True)
+    messages = []
+    collect(bv, options, progress=messages.append)
+    assert f"collecting {what} (0/600)" in messages and f"collecting {what} (512/600)" in messages
+
+    def cancel(message):
+        if message == f"collecting {what} (256/600)":
+            raise ExportCancelled("stop")
+
+    with pytest.raises(ExportCancelled):
+        collect(bv, options, progress=cancel)
+
+
 def test_is_auto_name():
     assert is_auto_name("sub_401000") and is_auto_name("data_DEAD") and is_auto_name("j_sub_10")
     assert not is_auto_name("sub_main") and not is_auto_name("main") and not is_auto_name("sub_")
@@ -995,6 +1016,30 @@ def test_write_file_atomic(tmp_path):
     with pytest.raises(OSError):
         write_file_atomic(str(directory), b"data")
     assert sorted(os.listdir(tmp_path)) == ["file.bin", "occupied"]
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root may write read-only files")
+def test_write_files_atomic_refuses_a_read_only_target(tmp_path):
+    """A read-only target used to be swapped out, leaving a hidden .bak behind on Windows."""
+    locked, other = tmp_path / "x.sym.elf", tmp_path / "x.map"
+    locked.write_bytes(b"old")
+    os.chmod(locked, stat.S_IREAD)
+    try:
+        with pytest.raises(PermissionError):
+            write_files_atomic([(str(other), b"map"), (str(locked), b"new")])
+        assert locked.read_bytes() == b"old" and not os.access(locked, os.W_OK)
+        assert sorted(os.listdir(tmp_path)) == ["x.sym.elf"]
+    finally:
+        os.chmod(locked, stat.S_IREAD | stat.S_IWRITE)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_write_file_atomic_keeps_the_permission_bits(tmp_path):
+    path = tmp_path / "private.sym.elf"
+    path.write_bytes(b"old")
+    os.chmod(path, 0o600)
+    write_file_atomic(str(path), b"new")
+    assert path.read_bytes() == b"new" and stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
 def test_write_files_atomic_cleans_up_failed_writes(tmp_path):
@@ -1342,3 +1387,171 @@ def test_exported_files_get_the_permissions_the_umask_allows(tmp_path):
     os.umask(mask)
     export_symbol_file(_one_function_view(), str(tmp_path / "out.elf"))
     assert stat.S_IMODE(os.stat(tmp_path / "out.elf").st_mode) == 0o666 & ~mask
+
+
+def test_section_and_module_lookups_scale_with_many_segments():
+    """Each section and import used to scan every segment: 20000 x 20000 took ~16 s on the fake view."""
+    import time
+
+    count = 30_000
+    segments = [bn.Segment(0x400000 + index * 0x100, 0x100) for index in range(count)]
+    bv = bn.BinaryView(b"\x00" * 0x100, 0x400000, arch=bn.Architecture["x86_64"], segments=segments)
+    for index in range(count):
+        bv.add_section(f".s{index}", 0x400000 + index * 0x100, 0x80)
+    started = time.monotonic()
+    sections = view_sections(bv)
+    assert time.monotonic() - started < 10  # only catches the quadratic scan, never a slow machine
+    assert len(sections) == count and sections[-1].start == (count - 1) * 0x100
+
+
+def test_segment_and_range_lookups_keep_first_match_semantics():
+    finder = bn_adapter._segment_finder([(0, 100, True, False), (50, 60, False, True), (200, 300, False, False)])
+    assert finder(55) == (0, 100, True, False) and finder(150) is None and finder(250)[0] == 200
+    disjoint = bn_adapter._segment_finder([(10, 20, True, False), (20, 30, False, True)])
+    assert disjoint(9) is None and disjoint(19)[0] == 10 and disjoint(20)[0] == 20 and disjoint(30) is None
+    assert bn_adapter._segment_finder([])(0) is None
+    ranges = bn_adapter._Ranges([(50, 60), (0, 10), (5, 20), (30, 30), (20, 25)])
+    assert [address in ranges for address in (0, 19, 20, 24, 25, 30, 49, 50, 59, 60)] == \
+        [True, True, True, True, False, False, False, True, True, False]
+    assert 0 not in bn_adapter._Ranges([])
+
+
+def test_imports_inside_and_outside_the_module_with_many_external_ranges():
+    bv = make_view()
+    for index in range(50):
+        bv.add_section(f".extern{index}", 0x900000 + index * 0x10, 0x10, bn.SectionSemantics.ExternalSectionSemantics)
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x402000, "inside"))
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x900120, "external"))
+    collection = collect(bv, ExportOptions(include_import_stubs=True))
+    assert [symbol.name for symbol in collection.symbols] == ["__imp_inside"]
+
+
+def test_data_past_the_end_of_a_32_bit_address_space_is_cut_not_fatal(tmp_path):
+    """One 4 GiB variable (or one running past 2**32) used to make the whole ELF export fail."""
+    bv = make_view("x86")
+    bv.add_function(0x401000, "main", size=0x40)
+    bv.define_user_data_var(0x402000, T.array(T.char(), 0x100000000), "huge")
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 0xFFFFFF00, "tail"))
+    bv.define_user_data_var(0xFFFFFF00, T.array(T.char(), 0x200), "tail")
+    path = tmp_path / "x.sym.elf"
+    export_symbol_file(bv, str(path))
+    sizes = {symbol.name: (symbol.addr, symbol.size) for symbol in read_symbol_file(path.read_bytes(), 0x400000).symbols}
+    assert sizes["main"] == (0x1000, 0x40)
+    assert sizes["huge"] == (0x2000, 0x100000000 - 0x402000)
+    assert sizes["tail"] == (0xFFFFFF00 - 0x400000, 0x100)
+    export_bundle(bv, str(tmp_path))  # the ELF, map and scripts all succeed
+
+
+def _named_struct_graph(bv, edges):
+    """``struct G<i>`` with one pointer member per entry of ``edges[i]`` and an ``int x``."""
+    arch = bv.arch
+    for index, targets in enumerate(edges):
+        members = [bn.StructureMember(T.pointer(arch, T.named_type_reference(f"G{target}",
+                                                                              type_class=NTR.StructNamedTypeClass)),
+                                      f"p{slot}", slot * 8) for slot, target in enumerate(targets)]
+        members.append(bn.StructureMember(T.int(4), "x", len(targets) * 8))
+        bv.define_user_type(f"G{index}", T.structure_type(f"struct G{index}", len(targets) * 8 + 8, members))
+    return T.pointer(arch, T.named_type_reference("G0", type_class=NTR.StructNamedTypeClass))
+
+
+def _check_named_graph(types, edges):
+    for index, targets in enumerate(edges):
+        info = types[f"struct G{index}"]
+        assert [member.type_name for member in info.members] == [f"struct G{target}*" for target in targets] + \
+            ["int32_t"], f"struct G{index}"
+
+
+def test_long_chains_of_named_structures_keep_their_member_types():
+    """A chain of 40 named structures used to come out with 'struct S31' { void* next } and S32..S39 missing."""
+    import random
+
+    chain = [[(index + 1) % 40] for index in range(40)]
+    bv = make_view()
+    bv.add_function(0x401000, "main", size=0x40, return_type=_named_struct_graph(bv, chain))
+    _check_named_graph({info.name: info for info in collect(bv).types}, chain)
+    registry: dict[str, TypeInfo] = {}
+    assert convert_type(bv, T.named_type_reference("G0", type_class=NTR.StructNamedTypeClass), registry) == "struct G0"
+    _check_named_graph(registry, chain)
+
+    rng = random.Random(7)
+    graph = [[rng.randrange(300) for _ in range(3)] for _ in range(300)]
+    graph[0] = [1, 2, 3]
+    bv = make_view()
+    bv.add_function(0x401000, "main", size=0x40, return_type=_named_struct_graph(bv, graph))
+    types = {info.name: info for info in collect(bv).types}
+    reachable, stack = set(), [0]
+    while stack:
+        node = stack.pop()
+        if node not in reachable:
+            reachable.add(node)
+            stack.extend(graph[node])
+    assert {name for name in types if name.startswith("struct G") and not name.endswith("*")} == \
+        {f"struct G{node}" for node in reachable}
+    for node in reachable:
+        assert [member.type_name for member in types[f"struct G{node}"].members][:3] == \
+            [f"struct G{target}*" for target in graph[node]]
+
+
+class _NoMemo(dict):
+    """A memo that stores nothing (real Binary Ninja types hash by handle, so equal types can miss the memo)."""
+
+    def __setitem__(self, key, value):
+        pass
+
+
+class _NoFailed(set):
+    def add(self, item):
+        pass
+
+
+def test_deferred_named_structures_drain_when_they_cannot_be_registered(monkeypatch):
+    """A ring of named structures with a full registry used to re-queue its members from each other forever."""
+    original_init = bn_adapter._TypeConverter.__init__
+    original_structure = bn_adapter._TypeConverter.structure
+    calls = [0]
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self._memo, self._failed, self._cut_memo = _NoMemo(), _NoFailed(), _NoMemo()
+
+    def structure(self, *args, **kwargs):
+        calls[0] += 1
+        assert calls[0] < 10_000, "the deferred worklist does not converge"
+        return original_structure(self, *args, **kwargs)
+
+    monkeypatch.setattr(bn_adapter._TypeConverter, "__init__", init)
+    monkeypatch.setattr(bn_adapter._TypeConverter, "structure", structure)
+    ring = [[(index + 1) % 20] for index in range(20)]
+    bv = make_view()
+    root = _named_struct_graph(bv, ring)
+    monkeypatch.setattr(bn_adapter, "MAX_TYPES", 0)
+    registry: dict[str, TypeInfo] = {}
+    assert convert_type(bv, root, registry) is None
+    assert registry == {} and calls[0] <= len(ring) * bn_adapter._DEFER_DEPTH  # linear: each key queued once
+
+    # With room in the registry the same converter settings still give every structure its member types.
+    monkeypatch.setattr(bn_adapter, "MAX_TYPES", 1_000_000)
+    calls[0] = 0
+    assert convert_type(bv, root, registry) == "struct G0*"
+    _check_named_graph(registry, ring)
+
+
+def test_a_deep_shared_unnamed_type_is_not_rewalked_for_every_use(monkeypatch):
+    """70 levels of an unnamed struct holding two of the next level: every use re-walked 200,000 steps."""
+    calls = [0]
+    original = bn_adapter._TypeConverter._convert
+
+    def counting(self, bn_type, depth):
+        calls[0] += 1
+        return original(self, bn_type, depth)
+
+    monkeypatch.setattr(bn_adapter._TypeConverter, "_convert", counting)
+    nested = T.int(4)
+    for _ in range(70):
+        nested = T.structure([(nested, "a"), (nested, "b")])
+    bv = make_view()
+    for index in range(4):
+        bv.add_function(0x401000 + index * 0x10, f"f{index}", size=0x10, return_type=T.pointer(bv.arch, nested))
+    collection = collect(bv)
+    assert calls[0] < 2_000  # was 4 x 200,000 (the step limit), producing nothing more
+    assert all(symbol.type_name is not None for symbol in collection.symbols)

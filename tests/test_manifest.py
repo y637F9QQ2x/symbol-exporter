@@ -94,7 +94,7 @@ def test_longdescription_is_shown_instead_of_the_readme(manifest):
 def test_version(manifest):
     from symbol_exporter import __version__
 
-    assert manifest["version"] == "1.0.1" == __version__
+    assert manifest["version"] == "1.0.2" == __version__
     assert VERSION_RE.match(manifest["version"])
     project = re.search(r"^\[project\]\n(.*?)(?:^\[|\Z)", _read("pyproject.toml"), re.M | re.S)
     assert project is not None

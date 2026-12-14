@@ -49,12 +49,16 @@ __all__ = [
 
 MAX_ABBREV_DECLS = 65536
 MAX_ABBREV_ATTRS = 256
+#: Distinct attribute specifications plus distinct attribute lists kept per parse (real files have a few thousand).
+MAX_SHARED_SPECS = 1 << 20
 MAX_UNITS = 65536
 #: Enough for everything the writer can emit (4 million symbols plus types).
 MAX_DIES = 4_500_000
 MAX_DIE_DEPTH = 256
 MAX_STRING = 65536
 MAX_INDIRECT = 4
+#: DIEs decoded may number at most one per this many bytes of ``.debug_info`` (plus slack, up to MAX_DIES).
+DIE_FACTOR = 2
 #: Attributes decoded may total this many per byte of ``.debug_info`` (zero-sized forms cost no bytes).
 ATTRIBUTE_FACTOR = 8
 #: ``DW_FORM_strp`` strings decoded may total this many times the input size.
@@ -203,8 +207,15 @@ def _parse_abbrev_table(buf: bytes, offset: int) -> dict[int, AbbrevDecl]:
     return _scan_abbrev_table(buf, offset)[0]
 
 
-def _scan_abbrev_table(buf: bytes, offset: int) -> tuple[dict[int, AbbrevDecl], int]:
-    """Parse one table; return it with the number of bytes it occupies."""
+def _scan_abbrev_table(buf: bytes, offset: int, shared: dict | None = None) -> tuple[dict[int, AbbrevDecl], int]:
+    """Parse one table; return it with the number of bytes it occupies.
+
+    Equal attribute specifications and attribute lists are stored once (in
+    ``shared``, which the tables of one parse have in common): a 2-byte
+    specification would otherwise cost a 64-byte object.
+    """
+    if shared is None:
+        shared = {}
     if offset < 0 or offset > len(buf):
         raise ParseError("abbreviation table offset is outside .debug_abbrev", offset)
     reader = ByteReader(buf)
@@ -237,8 +248,16 @@ def _scan_abbrev_table(buf: bytes, offset: int) -> tuple[dict[int, AbbrevDecl], 
             implicit = reader.sleb128() if form == dw.DW_FORM_implicit_const else None
             if len(attrs) >= MAX_ABBREV_ATTRS:
                 raise ParseError(f"abbreviation has more than {MAX_ABBREV_ATTRS} attributes", spec_offset)
-            attrs.append(AttrSpec(name, form, implicit))
-        table[code] = AbbrevDecl(code, tag, children == dw.DW_CHILDREN_yes, tuple(attrs))
+            key = (name, form, implicit)
+            spec = shared.get(key)
+            if spec is None:
+                if len(shared) >= MAX_SHARED_SPECS:
+                    raise ParseError("distinct attribute specifications exceed the safety budget", spec_offset)
+                spec = shared[key] = AttrSpec(name, form, implicit)
+            attrs.append(spec)
+        attr_list = tuple(attrs)
+        attr_list = shared.setdefault(attr_list, attr_list)
+        table[code] = AbbrevDecl(code, tag, children == dw.DW_CHILDREN_yes, attr_list)
     return table, reader.pos - offset
 
 
@@ -248,7 +267,8 @@ def _scan_abbrev_table(buf: bytes, offset: int) -> tuple[dict[int, AbbrevDecl], 
 class _State:
     """Bookkeeping shared by the units of one :func:`parse_debug_info` call."""
 
-    __slots__ = ("strings", "string_cache", "string_budget", "attribute_budget", "dies_left", "shared_values")
+    __slots__ = ("strings", "string_cache", "string_budget", "attribute_budget", "die_limit", "dies_left",
+                 "shared_values")
 
     def __init__(self, info: bytes, strings: bytes | None) -> None:
         self.strings = strings
@@ -256,7 +276,10 @@ class _State:
         size = len(info) + (len(strings) if strings is not None else 0)
         self.string_budget = Budget(STRING_FACTOR * size + BUDGET_SLACK, "DW_FORM_strp strings")
         self.attribute_budget = Budget(ATTRIBUTE_FACTOR * len(info) + BUDGET_SLACK, "DIE attributes")
-        self.dies_left = MAX_DIES
+        # Every DIE the writer emits averages well over DIE_FACTOR bytes; a stream of 1-byte attribute-less
+        # DIEs would otherwise cost hundreds of bytes of memory per input byte up to MAX_DIES.
+        self.die_limit = min(MAX_DIES, len(info) // DIE_FACTOR + BUDGET_SLACK)
+        self.dies_left = self.die_limit
         self.shared_values: dict[tuple[int, int, object], AttrValue] = {}
 
     def shared(self, name: int, form: int, value: object) -> AttrValue:
@@ -311,6 +334,7 @@ def _parse_debug_info(info: bytes, abbrev: bytes, little: bool, strings: bytes |
     tables: dict[int, dict[int, AbbrevDecl]] = {}
     abbrev_budget = Budget(ABBREV_FACTOR * len(abbrev) + BUDGET_SLACK, "abbreviation table bytes")
     state = _State(info, strings)
+    shared_specs: dict = {}
     offset = 0
     reader = ByteReader(info, little_endian=little)
     while offset < len(info):
@@ -349,7 +373,7 @@ def _parse_debug_info(info: bytes, abbrev: bytes, little: bool, strings: bytes |
             raise ParseError(f"unsupported address size {address_size}", offset)
         table = tables.get(abbrev_offset)
         if table is None:
-            table, consumed = _scan_abbrev_table(abbrev, abbrev_offset)
+            table, consumed = _scan_abbrev_table(abbrev, abbrev_offset, shared_specs)
             abbrev_budget.spend(consumed, abbrev_offset)
             tables[abbrev_offset] = table
         context = _Unit(offset, version, offset_size, address_size, state)
@@ -381,7 +405,7 @@ def _parse_dies(reader: ByteReader, table: dict[int, AbbrevDecl], unit: _Unit) -
             raise ParseError(f"unknown abbreviation code {code}", die_offset)
         state.dies_left -= 1
         if state.dies_left < 0:
-            raise ParseError(f"more than {MAX_DIES} DIEs", die_offset)
+            raise ParseError(f"more than {state.die_limit} DIEs", die_offset)
         state.attribute_budget.spend(len(decl.attrs) + 1, die_offset)
         attrs = tuple(_read_attribute(reader, spec, unit) for spec in decl.attrs)
         if decl.has_children:
@@ -842,7 +866,8 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
     for unit, die, scope in _walk(units):
         if die.offset not in dies:
             dies[die.offset] = (unit, die)
-            scopes[die.offset] = scope
+            if scope:  # lookups default to the empty scope: no entry for the (common) top-level DIEs
+                scopes[die.offset] = scope
     resolver = _Types(dies, scopes)
 
     types: dict[str, TypeInfo] = {}
@@ -899,7 +924,7 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
         if name is None:
             continue
         if len(sources) > 1:
-            scope = scopes.get(sources[-1].offset, scope)
+            scope = scopes.get(sources[-1].offset, ())  # top-level DIEs have no entry
         linkage = _limited(_string(first(dw.DW_AT_linkage_name)))
         external = any(_flag(item, dw.DW_AT_external) for item in sources)
         typed = next((item for item in sources if item.has(dw.DW_AT_type)), die)

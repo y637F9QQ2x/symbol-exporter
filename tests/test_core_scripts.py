@@ -521,3 +521,18 @@ def test_verification_order_of_preference():
     # Without real sections (all synthetic) functions still come first.
     bare = normalize_symbols(HEADERS + [Symbol("main", 0x1000, 0x10)])
     assert [s.name for s in pick(bare, plan_sections(bare), 1)] == ["main"]
+
+
+def test_script_line_cap_is_checked_before_the_line_list_is_built(monkeypatch):
+    import tracemalloc
+
+    monkeypatch.setattr(script_gen, "MAX_SCRIPT_LINES", 10)
+    text = "\n" * 2_000_000
+    tracemalloc.start()
+    try:
+        with pytest.raises(ParseError, match="more than 10 lines"):
+            check_script(text, "gdb")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 << 20  # split() first would hold a 2M-entry list (16 MiB) before rejecting

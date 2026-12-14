@@ -50,6 +50,27 @@ def test_detect_language():
 
 
 @pytest.mark.parametrize(
+    "name",
+    ["_RTC_CheckEsp", "__RTC_CheckEsp", "_RTC_InitBase", "_RSA_new", "__RSA_new", "_RAND_bytes", "_RNG_init",
+     "_RC_lower", "_RN" + "a" * 100_000 + "!"],
+)
+def test_c_names_that_start_with_r_are_not_rust_v0(name):
+    assert mangling_scheme(name) is None
+
+
+def test_msvc_rtc_c_program_is_not_detected_as_rust():
+    assert detect_language(["main", "_RTC_CheckEsp", "_RTC_InitBase", "_RTC_Shutdown"]) == LANG_C99
+    assert mangling_scheme("_RNvCs1234_7mycrate4main.llvm.12") == "rust"
+
+
+def test_rust_v0_vendor_suffix_may_start_with_a_dollar():
+    """The v0 grammar allows a vendor-specific suffix led by '.' or '$'."""
+    assert mangling_scheme("_RNvCs1234_7mycrate4main$x") == "rust"
+    assert mangling_scheme("__RNvCs1234_7mycrate4main$x.y") == "rust"
+    assert detect_language(["_RNvCs1234_7mycrate4main$x"]) == LANG_RUST
+
+
+@pytest.mark.parametrize(
     "text, scope, base",
     [
         ("main", (), "main"),

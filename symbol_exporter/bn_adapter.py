@@ -8,9 +8,13 @@ when a segment lies below it.
 
 from __future__ import annotations
 
+import bisect
+import errno
 import os
 import re
 import secrets
+import stat
+from collections import deque
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Sequence
 
@@ -108,6 +112,9 @@ _CV_RE = re.compile(r"^(?:(?:const|volatile)\s+)+|(?:\s+(?:const|volatile))+$")
 #: Characters with a meaning in Markdown, escaped where untrusted names reach the report.
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]()<>#!|~{}])")
 _MAX_TYPE_DEPTH = 64
+#: A named structure, union or class reached this deep is converted after the current top-level type, from depth
+#: 0, instead of inline: chains of pointers between named types would otherwise reach _MAX_TYPE_DEPTH and be cut.
+_DEFER_DEPTH = 16
 #: Most type conversions (``key()`` calls) for one top-level type before the rest is cut off.
 _MAX_TYPE_STEPS = 200_000
 _ANONYMOUS_MARKER = " <anonymous #"
@@ -506,7 +513,18 @@ class _TypeConverter:
         # depth or step limit cut short are kept: those do not depend on where the type was reached.
         self._memo: dict[Any, str] = {}
         self._failed: set[Any] = set()
+        # Results that a depth limit cut short, per (type, depth): a shared type reached again at the same depth is
+        # not walked again (a deep unnamed type used twice per level is otherwise re-walked to the step limit).
+        self._cut_memo: dict[tuple[Any, int], Any] = {}
+        # Named aggregates deferred by reference() (key, Binary Ninja type, encoding), converted by convert().
+        self._pending: deque[tuple[str, Any, TypeEncoding]] = deque()
+        self._pending_keys: set[str] = set()
+        # Every key ever deferred: each is queued at most once per converter, so the worklist always drains (a
+        # ring of named types that cannot be registered, e.g. with the registry full, would otherwise re-queue
+        # its members from each other forever).
+        self._deferred: set[str] = set()
         self.cuts = 0
+        self.step_cuts = 0
         self.steps = 0
 
     def _note(self, name: str, info: TypeInfo) -> None:
@@ -537,7 +555,16 @@ class _TypeConverter:
     def convert(self, bn_type: Any, depth: int = 0) -> Any:
         """Convert one top-level type (a symbol's or a parameter's), with a fresh step budget."""
         self.steps = 0
-        return self.key(bn_type, depth)
+        result = self.key(bn_type, depth)
+        while self._pending:  # named aggregates reached too deep to convert inline, each from depth 0
+            key, resolved, encoding = self._pending.popleft()
+            self._pending_keys.discard(key)
+            if key in self.registry:
+                continue
+            self.steps = 0
+            if self.structure(resolved, key, 0) is _FAIL and key not in self.registry:
+                self.make(key, 0, encoding, declaration=True)
+        return result
 
     def key(self, bn_type: Any, depth: int = 0) -> Any:
         if bn_type is None:
@@ -550,17 +577,24 @@ class _TypeConverter:
             return known
         if _safe(lambda: bn_type in self._failed, False):
             return _FAIL
+        cut = _safe(lambda: self._cut_memo.get((bn_type, depth)))
+        if cut is not None:
+            self.cuts += 1  # what contains it was cut short as well
+            return cut
         self.steps += 1
         if self.steps > _MAX_TYPE_STEPS:
             self.cuts += 1
+            self.step_cuts += 1
             return _FAIL
-        cuts = self.cuts
+        cuts, step_cuts = self.cuts, self.step_cuts
         result = self._convert(bn_type, depth)
         if self.cuts == cuts:  # nothing was cut short: the result holds wherever the type is reached
             if isinstance(result, str) and result in self.registry:
                 _safe(lambda: self._memo.__setitem__(bn_type, result))
             elif result is _FAIL:
                 _safe(lambda: self._failed.add(bn_type))
+        elif self.step_cuts == step_cuts and (result is _FAIL or (isinstance(result, str) and result in self.registry)):
+            _safe(lambda: self._cut_memo.__setitem__((bn_type, depth), result))  # only the depth limit cut it
         return result
 
     def _convert(self, bn_type: Any, depth: int) -> Any:
@@ -747,6 +781,15 @@ class _TypeConverter:
             if encoding is TypeEncoding.ENUM and resolved_class == TypeClass.EnumerationTypeClass:
                 return self.enumeration(resolved, key)
             if encoding is not TypeEncoding.ENUM and resolved_class == TypeClass.StructureTypeClass:
+                if depth >= _DEFER_DEPTH:
+                    if key in self._deferred:
+                        # Still queued, or already converted from depth 0 and not registered (checked above): it
+                        # cannot be registered, as inline conversion would have found.
+                        return key if key in self._pending_keys else _FAIL
+                    self._deferred.add(key)
+                    self._pending.append((key, resolved, encoding))
+                    self._pending_keys.add(key)
+                    return key
                 return self.structure(resolved, key, depth)
             size = _int(_safe(lambda: bn_type.width)) if encoding is TypeEncoding.ENUM else 0
             return self.make(key, size if size and 1 <= size <= 16 else (4 if encoding is TypeEncoding.ENUM else 0),
@@ -800,6 +843,41 @@ def _segments(bv: Any) -> list[tuple[int, int, bool, bool]]:
     return result
 
 
+class _Ranges:
+    """Membership in a union of half-open ``(start, end)`` ranges in O(log n) per lookup."""
+
+    __slots__ = ("_starts", "_ends")
+
+    def __init__(self, ranges: Iterable[tuple[int, ...]]) -> None:
+        merged: list[list[int]] = []
+        for start, end in sorted((item[0], item[1]) for item in ranges if item[0] < item[1]):
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        self._starts = [start for start, _ in merged]
+        self._ends = [end for _, end in merged]
+
+    def __contains__(self, address: int) -> bool:
+        index = bisect.bisect_right(self._starts, address) - 1
+        return index >= 0 and address < self._ends[index]
+
+
+def _segment_finder(
+        segments: Sequence[tuple[int, int, bool, bool]]) -> Callable[[int], tuple[int, int, bool, bool] | None]:
+    """``address -> the first of the sorted segments containing it`` (binary search when they do not overlap)."""
+    disjoint = all(previous[1] <= current[0] for previous, current in zip(segments, segments[1:]))
+    if not disjoint:
+        return lambda address: next((item for item in segments if item[0] <= address < item[1]), None)
+    starts = [item[0] for item in segments]
+
+    def find(address: int) -> tuple[int, int, bool, bool] | None:
+        index = bisect.bisect_right(starts, address) - 1
+        return segments[index] if index >= 0 and address < segments[index][1] else None
+
+    return find
+
+
 def _origin(bv: Any, segments: Sequence[tuple[int, int, bool, bool]]) -> int:
     base = image_base(bv)
     return min([base] + [start for start, _, _, _ in segments])
@@ -825,8 +903,7 @@ def view_sections(bv: Any, origin: int | None = None) -> tuple[Section, ...]:
     segments = _segments(bv)
     origin = _origin(bv, segments) if origin is None else origin
 
-    def segment_at(address: int) -> tuple[int, int, bool, bool] | None:
-        return next((item for item in segments if item[0] <= address < item[1]), None)
+    segment_at = _segment_finder(segments)
 
     sections = []
     mapping = _safe(lambda: bv.sections, {}) or {}
@@ -897,7 +974,11 @@ class _Collector:
         self.details: list[str] = []
         self.excluded: dict[str, int] = {}
         self.function_starts: set[int] = set()
+        #: How far the link-time addresses lie above the view's (sizes must fit the target address space in both).
+        self.link_shift = 0
         self.externals = self._external_ranges()
+        self._external_set = _Ranges(self.externals)
+        self._segment_set = _Ranges(segments)
 
     def _external_ranges(self) -> list[tuple[int, int]]:
         ranges = []
@@ -924,9 +1005,7 @@ class _Collector:
         self.excluded[reason] = self.excluded.get(reason, 0) + 1
 
     def in_module(self, address: int) -> bool:
-        if any(start <= address < end for start, end in self.externals):
-            return False
-        return any(start <= address < end for start, end, _, _ in self.segments)
+        return address not in self._external_set and address in self._segment_set
 
     def type_key(self, bn_type: Any) -> str | None:
         if self.types is None or bn_type is None:
@@ -1068,7 +1147,9 @@ def _collect_symbols_without_functions(ctx: _Collector) -> None:
     """Function symbols Binary Ninja did not analyse into functions (exported with size 0)."""
     bv, options, spec = ctx.bv, ctx.options, ctx.spec
     for symbol_type in (SymbolType.FunctionSymbol, SymbolType.LibraryFunctionSymbol):
-        for bn_symbol in _safe(lambda symbol_type=symbol_type: list(bv.get_symbols_of_type(symbol_type)), []) or []:
+        found = _safe(lambda symbol_type=symbol_type: list(bv.get_symbols_of_type(symbol_type)), []) or []
+        for index, bn_symbol in enumerate(found):
+            ctx.tick(index, len(found), "function symbols")
             address = _int(_safe(lambda bn_symbol=bn_symbol: bn_symbol.address))
             if address is None or address in ctx.function_starts:
                 continue  # unlocatable, or the symbol of an analysed function (handled above)
@@ -1125,6 +1206,10 @@ def _collect_data(ctx: _Collector) -> None:
         type_name = ctx.type_key(bn_type)
         if not size and type_name is not None:
             size = _type_size(ctx.registry, type_name)
+        if ctx.spec.max_address < U64_MAX:
+            # A variable that runs past the end of a narrower address space (a 4 GiB array in a 32-bit view) is cut
+            # at its end, so that one symbol cannot make the whole ELF export fail.
+            size = max(0, min(size, ctx.spec.max_address + 1 - (address + ctx.link_shift), ctx.spec.max_address))
         if type_name is None:
             type_name = ctx.blob_type(size)
         ctx.add(name, address, size=size, kind=SymbolKind.OBJECT, type_name=type_name, binding=_binding(bn_symbol),
@@ -1146,7 +1231,9 @@ def _type_size(registry: dict[str, TypeInfo], name: str) -> int:
 
 
 def _collect_labels(ctx: _Collector) -> None:
-    for bn_symbol in _safe(lambda: list(ctx.bv.get_symbols_of_type(SymbolType.LocalLabelSymbol)), []) or []:
+    labels = _safe(lambda: list(ctx.bv.get_symbols_of_type(SymbolType.LocalLabelSymbol)), []) or []
+    for index, bn_symbol in enumerate(labels):
+        ctx.tick(index, len(labels), "labels")
         names = _pick_names(bn_symbol, None, True)
         address = _int(_safe(lambda bn_symbol=bn_symbol: bn_symbol.address))
         if names is None or address is None or address < ctx.origin:
@@ -1180,6 +1267,7 @@ def collect(bv: Any, options: ExportOptions | None = None, *, progress: Progress
             spec.max_address + 1:
         file_origin = original - (base - origin)  # the link-time address of the origin
     ctx = _Collector(bv, options, spec, origin, segments, progress)
+    ctx.link_shift = max(0, file_origin - origin)
     if options.include_functions:
         _collect_functions(ctx)
         _collect_symbols_without_functions(ctx)
@@ -1304,6 +1392,16 @@ def _discard_own_file(path: str) -> None:
         pass
 
 
+def _copy_mode(target: str, temporary: str) -> None:
+    """Give the staged file the permission bits of the regular file it replaces (best effort)."""
+    try:
+        info = os.lstat(target)
+        if stat.S_ISREG(info.st_mode):
+            os.chmod(temporary, stat.S_IMODE(info.st_mode))
+    except OSError:
+        pass  # no file to replace, or a file system without permission bits
+
+
 def write_file_atomic(path: str, data: bytes) -> None:
     """Write ``data`` to ``path`` through a temporary file in the same directory."""
     write_files_atomic([(path, data)])
@@ -1314,12 +1412,16 @@ def write_files_atomic(items: Sequence[tuple[str, bytes]]) -> None:
 
     Every file is first written to a new, randomly named temporary file next
     to it; only when all writes succeeded are they renamed into place.  If a
-    rename fails, the files already replaced are restored from backups.
+    rename fails, the files already replaced are restored from backups.  A
+    read-only existing file is refused (:class:`PermissionError`), as a plain
+    ``open(path, "wb")`` would; a replaced file keeps its permission bits.
     """
     targets = [os.path.abspath(path) for path, _ in items]
     for target in targets:
         if os.path.isdir(target):
             raise IsADirectoryError(f"{target} is a directory")
+        if os.path.exists(target) and not os.access(target, os.W_OK):
+            raise PermissionError(errno.EACCES, "the existing file is read-only", target)
     staged: list[tuple[str, str]] = []
     try:
         for path, data in items:
@@ -1328,6 +1430,7 @@ def write_files_atomic(items: Sequence[tuple[str, bytes]]) -> None:
             staged.append((temporary, target))
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(data)
+            _copy_mode(target, temporary)
     except BaseException:
         for temporary, _ in staged:
             _discard_own_file(temporary)

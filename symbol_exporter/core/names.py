@@ -20,6 +20,11 @@ __all__ = [
 CPP_MANGLINGS = frozenset({"itanium", "msvc"})
 
 _RUST_LEGACY_RE = re.compile(r"17h[0-9a-f]{16}E(?:\.[0-9A-Za-z_.$]*)?\Z")
+# Rust v0: ``_R``, an optional decimal encoding version, a path tag, then an
+# ASCII body that holds at least one decimal identifier length (an optional
+# LLVM ``.suffix`` may follow). C names such as ``_RTC_CheckEsp``, ``_RSA_new``
+# or ``_RNG_init`` do not match.
+_RUST_V0_RE = re.compile(r"_?_R[0-9]*[NCMXYIB](?=[0-9A-Za-z_]*[0-9])[0-9A-Za-z_]*(?:[.$][0-9A-Za-z_.$]*)?\Z")
 _OPERATOR_TOKENS = (
     "<=>", "<<=", ">>=", "->*", "new[]", "delete[]", "()", "[]", "<<", ">>", "<=", ">=", "->", "&&", "||", "++",
     "--", "==", "!=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "new", "delete", "<", ">", "+", "-", "*",
@@ -38,7 +43,7 @@ def mangling_scheme(name: str) -> str | None:
     """
     if not isinstance(name, str):
         return None
-    if name.startswith(("_R", "__R")) and len(name) > 3 and name.lstrip("_")[1:2].isupper():
+    if name.startswith(("_R", "__R")) and _RUST_V0_RE.match(name):
         return "rust"
     if name.startswith(("_Z", "__Z")) and len(name) > 3:
         return "rust" if _RUST_LEGACY_RE.search(name) else "itanium"

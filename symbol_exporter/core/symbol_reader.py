@@ -53,6 +53,15 @@ def _section_data(image: ElfImage, name: str) -> bytes | None:
     return section.data
 
 
+def _compressed_debug_sections(image: ElfImage) -> bool:
+    """Whether a DWARF section this reader uses is ``SHF_COMPRESSED`` (not decoded here)."""
+    for name in (".debug_info", ".debug_abbrev", ".debug_str", ".debug_ranges"):
+        section = image.section(name)
+        if section is not None and section.flags & ef.SHF_COMPRESSED:
+            return True
+    return False
+
+
 _NAME_KEYS = ("linkage_name", "qualified_name", "name")
 
 
@@ -123,7 +132,8 @@ def _read_symbol_file(buf: bytes, base: int) -> SymbolFile:
     build_id = read_build_id(image)
     info = _section_data(image, ".debug_info")
     abbrev = _section_data(image, ".debug_abbrev")
-    if info is None or abbrev is None:
+    if info is None or abbrev is None or _compressed_debug_sections(image):
+        # No DWARF, or SHF_COMPRESSED DWARF (objcopy --compress-debug-sections): keep the .symtab
         return SymbolFile(image, symbols_from_elf(image, base), (), (), build_id)
     symbols = symbols_from_elf(image, base, labels=True)
     units = _parse_debug_info(info, abbrev, image.little_endian, _section_data(image, ".debug_str"))

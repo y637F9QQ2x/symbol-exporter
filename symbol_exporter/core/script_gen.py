@@ -599,9 +599,9 @@ def check_script(text: object, dialect: str) -> ScriptCheck:
 
 @guard_parser
 def _check_script(text: str, dialect: str) -> ScriptCheck:
-    lines = text.split("\n")
-    if len(lines) > MAX_SCRIPT_LINES:
+    if text.count("\n") >= MAX_SCRIPT_LINES:  # checked before split() builds the line list
         raise ParseError(f"script has more than {MAX_SCRIPT_LINES} lines")
+    lines = text.split("\n")
     commands: list[ScriptCommand] = []
     out = _Collector()
     for number, raw in enumerate(lines, 1):

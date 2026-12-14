@@ -315,3 +315,18 @@ def test_writer_entry_outside_sections_and_preferred_base():
 def test_writer_rejects_bad_sections_and_entries(kwargs, message):
     with pytest.raises(ExportError, match=message):
         write_linker_map(SYMBOLS, 0, bits=32, **kwargs)
+
+
+def test_line_cap_is_checked_before_the_line_list_is_built(monkeypatch):
+    import tracemalloc
+
+    monkeypatch.setattr(map_writer, "MAX_MAP_LINES", 10)
+    text = "\n" * 2_000_000
+    tracemalloc.start()
+    try:
+        with pytest.raises(ParseError, match="more than 10 lines"):
+            parse_linker_map(text)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 << 20  # split() first would hold a 2M-entry list (16 MiB) before rejecting

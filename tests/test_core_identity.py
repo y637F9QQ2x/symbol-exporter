@@ -25,7 +25,8 @@ def identify(data: bytes, sized: bool = True):
 
 
 def note(name: bytes, note_type: int, desc: bytes, order: str = "<", align: int = 4) -> bytes:
-    padded_name = name + bytes(-len(name) % align)
+    """One note laid out as the gABI and binutils do: the descriptor starts at align_up(12 + namesz, align)."""
+    padded_name = name + bytes(-(12 + len(name)) % align)
     padded_desc = desc + bytes(-len(desc) % align)
     return struct.pack(order + "III", len(name), len(desc), note_type) + padded_name + padded_desc
 
@@ -177,7 +178,7 @@ def test_malformed_note_regions_keep_the_header_identity(notes, via):
 
 def test_a_misparsed_note_segment_falls_back_to_the_note_sections():
     """A PT_NOTE with p_align 8 that merges 4-aligned notes overruns; the SHT_NOTE (align 4) has the build-id."""
-    notes = note(b"GNU\x00", 1, bytes(16)) + note(b"GNU\x00", 3, BUILD_ID)
+    notes = note(b"GNU\x00", 1, bytes(12)) + note(b"GNU\x00", 3, BUILD_ID)  # a 12-byte desc breaks 8-alignment
     data = elf(notes=notes, via="both", align=8, section_align=4)
     assert identify(elf(notes=notes, via="program", align=8)).uuid is None  # the segment alone misparses
     result = identify(data)
@@ -209,6 +210,31 @@ def test_identical_note_headers_are_scanned_once(program):
     assert [request for request in requests if request[0] == body_offset] == [(body_offset, len(body))]
     oversized = note_table_elf([(0, identity_module.MAX_READ + 1)], body, program=program)
     assert identify(oversized).uuid is None  # a corrupt size skips the region instead of failing
+
+
+@pytest.mark.parametrize("via", ["program", "section"])
+def test_eight_byte_aligned_build_id_note_uses_the_gabi_descriptor_offset(via):
+    """readelf -n prints 0102..1314 for this note: the descriptor sits at offset 16, not 20."""
+    raw = struct.pack("<III", 4, 20, 3) + b"GNU\x00" + bytes(range(1, 21)) + bytes(4)
+    result = identify(elf(notes=raw, via=via, align=8))
+    assert result.uuid == bytes(range(1, 21)) and result.gdb_build_id == bytes(range(1, 21))
+    two = struct.pack("<III", 4, 3, 1) + b"GNU\x00" + b"abc" + bytes(5) + raw  # next note at align_up(16 + 3, 8)
+    assert identify(elf(notes=two, via=via, align=8)).uuid == bytes(range(1, 21))
+
+
+@pytest.mark.parametrize("field, value, via, uuid", [
+    ("shoff", 0xDEADBEEF, "section", None),  # no PT_NOTE and a corrupt e_shoff (an anti-analysis trick)
+    ("shnum", 0xFFFF, "section", None),
+    ("phoff", 0xDEADBEEF, "both", BUILD_ID),  # the section headers still yield the build-id
+])
+def test_header_tables_outside_the_file_keep_the_elf_header_fields(field, value, via, uuid):
+    """A corrupt e_shoff/e_shnum/e_phoff must not discard machine, e_flags and OS ABI."""
+    data = bytearray(elf(bits=32, machine=8, flags=0x70001007, osabi=3, notes=note(b"GNU\x00", 3, BUILD_ID), via=via))
+    offsets = {"phoff": (28, "<I"), "shoff": (32, "<I"), "shnum": (48, "<H")}
+    struct.pack_into(offsets[field][1], data, offsets[field][0], value)
+    result = identify(bytes(data))
+    assert result.format == "elf" and (result.elf.machine, result.elf.flags, result.elf.osabi) == (8, 0x70001007, 3)
+    assert result.uuid == uuid
 
 
 def test_elf_table_limits(monkeypatch):

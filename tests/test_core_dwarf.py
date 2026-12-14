@@ -701,6 +701,44 @@ def test_reader_tree_tolerance_and_caps(monkeypatch):
         parse_debug_info(unit_bytes(b"\x01") * 3, flat)
 
 
+def test_abbreviation_specs_are_stored_once():
+    """65536 decls x 256 (DW_AT_name, data1) specs used to cost ~32 bytes of memory per input byte."""
+    import tracemalloc
+
+    decl = bytes([0x24, 0]) + bytes([0x03, 0x0B]) * 256 + b"\x00\x00"
+    abbrev = b"".join(encode_uleb128(code) + decl for code in range(1, 2049)) + b"\x00"
+    tracemalloc.start()
+    try:
+        table = parse_abbrev_table(abbrev)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(table) == 2048 and all(len(item.attrs) == 256 for item in table.values())
+    assert table[1].attrs[0] == AttrSpec(0x03, 0x0B) and table[1].attrs[0] is table[2048].attrs[255]
+    assert peak < 3 * len(abbrev)  # was over 30x the input
+
+
+def test_distinct_abbreviation_specs_are_budgeted(monkeypatch):
+    monkeypatch.setattr(dwarf_reader, "MAX_SHARED_SPECS", 64)
+    decl = bytes([0x24, 0]) + b"".join(encode_uleb128(name) + b"\x0b" for name in range(1, 100)) + b"\x00\x00"
+    with pytest.raises(ParseError, match="safety budget"):
+        parse_abbrev_table(b"\x01" + decl + b"\x00")
+    with pytest.raises(ParseError, match="safety budget"):
+        parse_debug_info(unit_bytes(b"\x01"), b"\x01" + decl + b"\x00")
+
+
+def test_die_count_is_budgeted_by_input_size():
+    """A stream of 1-byte attribute-less DIEs cost ~400 bytes of memory per input byte, up to 4.5M DIEs."""
+    flat = single_die_abbrev([], tag=0x24)
+    count = 200_000  # far below MAX_DIES, but more than one DIE per DIE_FACTOR bytes plus the slack
+    assert count < dwarf_reader.MAX_DIES
+    with pytest.raises(ParseError, match="DIEs"):
+        parse_debug_info(unit_bytes(b"\x01" * count), flat)
+    limit = len(unit_bytes(b"")) // dwarf_reader.DIE_FACTOR + dwarf_reader.BUDGET_SLACK
+    (unit,) = parse_debug_info(unit_bytes(b"\x01" * (limit - 1000)), flat)  # within the slack: still accepted
+    assert len(unit.dies) == limit - 1000
+
+
 def test_reader_budget_for_zero_sized_attributes(monkeypatch):
     wide = single_die_abbrev([FORM_FLAG_PRESENT] * 256)  # 256 attributes that occupy no bytes
     (unit,) = parse_debug_info(unit_bytes(b"\x01" * 2), wide)  # within the fixed slack

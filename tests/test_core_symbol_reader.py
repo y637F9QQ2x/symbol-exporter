@@ -106,6 +106,31 @@ def test_strp_names_resolve_through_debug_str():
     assert result.symbols == (Symbol("entry", 0x1000, 4, FUNC, "long"),)
 
 
+@pytest.mark.parametrize("compressed", [".debug_info", ".debug_abbrev", ".debug_str"])
+def test_compressed_debug_sections_fall_back_to_the_symbol_table(compressed):
+    """objcopy --compress-debug-sections=zlib-gabi output keeps its .symtab instead of failing."""
+    import zlib
+
+    abbrev = bytes([1, 0x11, 1, 0, 0, 2, 0x2E, 0, 0x03, 0x0E, 0x11, 0x01, 0x49, 0x13, 0, 0,
+                    3, 0x24, 0, 0x03, 0x0E, 0x3E, 0x0B, 0x0B, 0x0B, 0, 0, 0])
+    strings = b"\x00entry\x00long\x00"
+    body = b"\x01" + b"\x02" + struct.pack("<II", 1, 0x401000) + struct.pack("<I", 11 + 1 + 13) + b"\x03"
+    body += struct.pack("<I", 7) + b"\x05\x08" + b"\x00"
+    info = struct.pack("<IHIB", 7 + len(body), 4, 0, 4) + body
+    contents = {".debug_abbrev": abbrev, ".debug_info": info, ".debug_str": strings}
+    sections = []
+    for name, data in contents.items():
+        if name == compressed:  # Elf32_Chdr (ELFCOMPRESS_ZLIB) + zlib stream, flagged SHF_COMPRESSED
+            sections.append(ExtraSection(name, struct.pack("<III", 1, len(data), 1) + zlib.compress(data),
+                                         flags=0x800, addralign=4))
+        else:
+            sections.append(ExtraSection(name, data))
+    data = build_elf(normalize_symbols([Symbol("entry", 0x1000, 4)]), resolve_arch("x86"), 0x400000, tuple(sections))
+    result = read_symbol_file(data, 0x400000)
+    assert not result.has_dwarf and result.types == ()
+    assert result.symbols == (Symbol("entry", 0x1000, 4, FUNC),)
+
+
 def test_reader_errors():
     with pytest.raises(TypeError):
         read_symbol_file("elf")

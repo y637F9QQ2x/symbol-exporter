@@ -249,9 +249,9 @@ def _public_line(location: tuple[int, int], words: list[str], static: bool) -> M
 def _parse_linker_map(text: str) -> LinkerMap:
     if "\x00" in text:
         raise ParseError("map contains NUL characters")
-    lines = text.split("\n")
-    if len(lines) > MAX_MAP_LINES:
+    if text.count("\n") >= MAX_MAP_LINES:  # checked before split() builds the line list
         raise ParseError(f"map has more than {MAX_MAP_LINES} lines")
+    lines = text.split("\n")
     module_name: str | None = None
     preferred: int | None = None
     entry: tuple[int, int] | None = None
