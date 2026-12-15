@@ -150,7 +150,7 @@ def test_pyproject_configures_only_the_development_tools():
 
 def test_workflows():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci and "python -m coverage report" in ci
     release = _read(os.path.join(".github", "workflows", "release.yml"))
