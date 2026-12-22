@@ -145,6 +145,11 @@ with the reason.  Details beyond the format limits are left out instead of the
 function: a function with more than 4096 chunks keeps only the size of its
 entry chunk, one with more than 1024 parameters gets no prototype, and a name
 nested more than 64 scopes deep keeps its symbol name without the scopes.
+Types nested more than 64 levels deep, or needing more than 200000 conversion
+steps, are cut short, and no more than 65536 types are described.  None of
+these cuts is silent: after an ELF symbol file or bundle export, the report
+lists each kind under "Described incompletely" with its count (for type cuts,
+a lower bound), and the log repeats it as a warning.
 
 ## Output formats
 
@@ -235,6 +240,11 @@ symbols under "Static symbols".  Symbols outside every section (such as PE
 header symbols) are listed in section `0000` with their absolute address.  The
 format has no sizes or types.  Whitespace and non-printable characters in
 names are replaced with `_` because the format is whitespace-delimited.
+MSVC C++ names are listed demangled by default; with *Decorated MSVC Names in
+Linker Maps* (`symbol_exporter.mapDecoratedNames`) on, functions and data
+symbols with an MSVC-decorated name are listed under that name
+(`?bar@Foo@@QEAAXH@Z`), as `link.exe /MAP` lists them.  Aliases and import
+stubs keep their exported names.
 
 ### GDB and LLDB scripts
 
@@ -346,6 +356,7 @@ debuggers infer o32 for 32-bit and n64 for 64-bit files.
 | `symbol_exporter.useRawNames` | Prefer Raw (Mangled) Names | on | Export raw Itanium/Rust mangled names (MSVC names are always demangled) |
 | `symbol_exporter.includeImportStubs` | Export Import Stubs and Slots | on | Export import stubs (`name@plt`) and import slots (`__imp_name`) inside the module |
 | `symbol_exporter.includeLocalLabels` | Export Local Labels | off | Export local code labels (without DWARF, GDB may then show labels in backtraces) |
+| `symbol_exporter.mapDecoratedNames` | Decorated MSVC Names in Linker Maps | off | List MSVC C++ names in linker maps in their decorated form (`?bar@Foo@@...`), as `link.exe /MAP` does |
 | `symbol_exporter.verifyLimit` | Script Verification Lookups | 16 | Number of verification lookups in the GDB/LLDB scripts (0-1000) |
 
 The settings are under `Settings > Symbol Exporter`.  Earlier releases named
@@ -466,7 +477,14 @@ The suite contains:
   rebasing, atomic writes), the command flows and dialogs, settings, plugin
   registration under a random package name, and the `plugin.json` manifest.
 
-The suite passes on CPython 3.10, 3.11, 3.12, 3.13 and 3.14.
+Opt-in environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `SYMBOL_EXPORTER_PERF` | Also assert the elapsed-time budgets of the performance regression tests (off by default: shared CI runners are too slow for fixed budgets; the tests still run and check their results) |
+| `BN_INSTALL_DIR` | Binary Ninja installation for `tests/test_api_conformance.py` (skipped when none is found) |
+
+CI runs the suite on CPython 3.10, 3.11, 3.12 and 3.13 (Linux and Windows).
 
 ## License
 

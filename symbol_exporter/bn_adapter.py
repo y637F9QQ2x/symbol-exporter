@@ -119,6 +119,21 @@ _DEFER_DEPTH = 16
 _MAX_TYPE_STEPS = 200_000
 _ANONYMOUS_MARKER = " <anonymous #"
 _MAX_DETAILS = 20
+#: What each kind of cut in ``Collection.incomplete`` means.  Type cuts can hide further cuts below them, so
+#: their counts are lower bounds.
+_INCOMPLETE_TEXT = {
+    "type_cut": (f"Symbol or parameter types cut short (nested deeper than {_MAX_TYPE_DEPTH} levels, or more than "
+                 f"{_MAX_TYPE_STEPS} conversion steps; the rest is left out or described as void, a byte array or "
+                 "a declaration): at least {count}"),
+    "type_table_full": (f"Symbol or parameter types not fully described because the type table reached its limit "
+                        f"of {MAX_TYPES} types: at least {{count}}"),
+    "ranges": (f"Functions with more than {MAX_RANGES} separate address ranges, described by their entry chunk "
+               "only: {count}"),
+    "params": f"Functions with more than {MAX_PARAMETERS} parameters, exported without a prototype: {{count}}",
+    "scope": (f"Names nested deeper than {MAX_SCOPE_DEPTH} namespaces or classes, exported without their scope in "
+              "DWARF: {count}"),
+    "data_size": "Data symbols running past the end of the target's address space, cut at its end: {count}",
+}
 _PROGRESS_EVERY = 256
 _FAIL = object()
 Progress = Callable[[str], None]
@@ -146,6 +161,8 @@ class ExportOptions:
     verify_limit: int = DEFAULT_VERIFY_LIMIT
     include_import_stubs: bool = True
     include_local_labels: bool = False
+    #: Write the decorated (mangled) form of MSVC names in linker maps, as ``link.exe /MAP`` does.
+    map_decorated_names: bool = False
 
     def __post_init__(self) -> None:
         limit = self.verify_limit
@@ -176,6 +193,8 @@ class Collection:
     excluded: tuple[tuple[str, int], ...] = ()
     cu_name: str = DEFAULT_CU_NAME
     comp_dir: str | None = None
+    #: ``(reason, count)`` for details a format or work limit left out (see :data:`_INCOMPLETE_TEXT`).
+    incomplete: tuple[tuple[str, int], ...] = ()
 
     @property
     def function_count(self) -> int:
@@ -236,6 +255,13 @@ class ExportReport:
     types_supported: bool = True
     skipped_details: tuple[str, ...] = ()
     instructions: tuple[str, ...] = ()
+    #: ``(reason, count)`` for details a format or work limit left out of the written files.
+    incomplete: tuple[tuple[str, int], ...] = ()
+
+    def incomplete_lines(self) -> list[str]:
+        """One sentence per kind of detail a limit left out (empty when nothing was cut)."""
+        return [_INCOMPLETE_TEXT[reason].format(count=count) for reason, count in self.incomplete
+                if reason in _INCOMPLETE_TEXT and count > 0]
 
     def counts(self) -> str:
         """``2 functions, 1 data symbol and 3 types`` (no type count for formats without types)."""
@@ -262,6 +288,10 @@ class ExportReport:
             lines += [f"* {_markdown_text(detail)}" for detail in self.skipped_details]
             if self.skipped > len(self.skipped_details):
                 lines.append(f"* ... and {self.skipped - len(self.skipped_details)} more")
+        incomplete = self.incomplete_lines()
+        if incomplete:
+            lines += ["", "Described incompletely (format or work limits):", ""]
+            lines += [f"* {line}" for line in incomplete]
         return "\n".join(lines) + "\n"
 
 
@@ -428,6 +458,8 @@ class _Names:
     debug_name: str | None = None
     scope: tuple[str, ...] = ()
     linkage_name: str | None = None
+    #: The scope was nested too deeply to describe and was left out.
+    scope_cut: bool = False
 
 
 def _demangled(full: str | None, short: str | None) -> str | None:
@@ -463,7 +495,7 @@ def _pick_names(symbol: Any, fallback: Any, use_raw: bool) -> _Names | None:
         scope, base = (), raw  # Binary Ninja could not demangle it
     scope = tuple(sanitize_name(part) or "_" for part in scope)
     if len(scope) > MAX_SCOPE_DEPTH:
-        return _Names(symtab, None, (), raw)  # too deep to describe: keep the names, drop the scope and debug name
+        return _Names(symtab, None, (), raw, True)  # too deep to describe: keep the names, drop the scope and debug name
     return _Names(symtab, base if base != symtab else None, scope, raw)
 
 
@@ -532,6 +564,8 @@ class _TypeConverter:
         self.cuts = 0
         self.step_cuts = 0
         self.steps = 0
+        #: Types not registered because the registry held MAX_TYPES types.
+        self.refused = 0
 
     def _note(self, name: str, info: TypeInfo) -> None:
         """Index a registered type for :meth:`anonymous` (only names containing ``<anonymous #``)."""
@@ -546,6 +580,7 @@ class _TypeConverter:
     def register(self, info: TypeInfo) -> Any:
         if info.name not in self.registry:
             if len(self.registry) >= MAX_TYPES:
+                self.refused += 1
                 return _FAIL
             self.registry[info.name] = info
             if self._anonymous is not None:
@@ -979,6 +1014,8 @@ class _Collector:
         self.skipped = 0
         self.details: list[str] = []
         self.excluded: dict[str, int] = {}
+        #: Details a format or work limit left out, per kind (keys of _INCOMPLETE_TEXT).
+        self.incomplete: dict[str, int] = {}
         self.function_starts: set[int] = set()
         #: How far the link-time addresses lie above the view's (sizes must fit the target address space in both).
         self.link_shift = 0
@@ -1010,13 +1047,31 @@ class _Collector:
     def exclude(self, reason: str) -> None:
         self.excluded[reason] = self.excluded.get(reason, 0) + 1
 
+    def note(self, reason: str) -> None:
+        """Count a detail that a format or work limit left out (reported, never silent)."""
+        self.incomplete[reason] = self.incomplete.get(reason, 0) + 1
+
+    def converting(self, convert: Callable[[], Any]) -> Any:
+        """Run the conversion of one symbol's or parameter's type; note whether a limit cut it (once per call)."""
+        if self.types is None:
+            return convert()
+        cuts, refused = self.types.cuts, self.types.refused
+        result = convert()
+        if self.types.cuts != cuts:
+            self.note("type_cut")
+        if self.types.refused != refused:
+            self.note("type_table_full")
+        return result
+
     def in_module(self, address: int) -> bool:
         return address not in self._external_set and address in self._segment_set
 
-    def type_key(self, bn_type: Any) -> str | None:
+    def type_key(self, bn_type: Any, counted: bool = True) -> str | None:
+        """The registered name of ``bn_type`` (``counted``: note a cut, unless the caller notes it itself)."""
         if self.types is None or bn_type is None:
             return None
-        key = self.types.convert(bn_type)
+        types = self.types
+        key = self.converting(lambda: types.convert(bn_type)) if counted else types.convert(bn_type)
         return key if isinstance(key, str) else None
 
     def blob_type(self, size: int) -> str | None:
@@ -1040,6 +1095,12 @@ class _Collector:
         return symbol
 
 
+def _note_scope(ctx: _Collector, names: _Names) -> None:
+    """Count an exported name whose scope was too deep for DWARF (only DWARF records scopes)."""
+    if names.scope_cut and ctx.options.include_dwarf:
+        ctx.note("scope")
+
+
 def _thumb(spec: ArchSpec, arch: Any) -> bool:
     name = str(_safe(lambda: arch.name, "") or "")
     return spec.thumb_bit and name.lower().startswith("thumb")
@@ -1056,6 +1117,8 @@ def _prototype(ctx: _Collector, func: Any) -> dict[str, Any]:
             params.append(Parameter(name, ctx.type_key(_safe(lambda parameter=parameter: parameter.type))))
         fields["params"] = tuple(params)
         fields["variadic"] = _flag(_safe(lambda: function_type.has_variable_arguments), False)
+    elif parameters is not None:
+        ctx.note("params")
     can_return = _safe(lambda: func.can_return)
     fields["noreturn"] = not _flag(can_return, True)
     return fields
@@ -1124,6 +1187,7 @@ def _collect_functions(ctx: _Collector) -> None:
             ranges = ()
         if len(ranges) > MAX_RANGES:
             ranges = ()  # too many chunks to describe: the function keeps the size of its entry chunk
+            ctx.note("ranges")
         binding = _binding(bn_symbol)
         if stub:
             name = label if label.endswith("@plt") else label + "@plt"
@@ -1134,6 +1198,7 @@ def _collect_functions(ctx: _Collector) -> None:
                           scope=names.scope, debug_name=names.debug_name, linkage_name=names.linkage_name, **fields)
         if primary is None:
             continue
+        _note_scope(ctx, names)
         for alias in _safe(lambda start=start: list(bv.get_symbols(start, 1)), []) or []:
             if _safe(lambda alias=alias: alias.address) != start:
                 continue
@@ -1174,8 +1239,9 @@ def _collect_symbols_without_functions(ctx: _Collector) -> None:
             if address < ctx.origin:
                 ctx.skip(names.symtab, address, "below the lowest mapped address")
                 continue
-            ctx.add(names.symtab, address, thumb=thumb, binding=_binding(bn_symbol), scope=names.scope,
-                    debug_name=names.debug_name, linkage_name=names.linkage_name)
+            if ctx.add(names.symtab, address, thumb=thumb, binding=_binding(bn_symbol), scope=names.scope,
+                       debug_name=names.debug_name, linkage_name=names.linkage_name) is not None:
+                _note_scope(ctx, names)
 
 
 def _collect_data(ctx: _Collector) -> None:
@@ -1207,19 +1273,30 @@ def _collect_data(ctx: _Collector) -> None:
             continue
         variable = _safe(lambda address=address: bv.get_data_var_at(address))
         bn_type = _safe(lambda: variable.type) if variable is not None else None
-        size = _int(_safe(lambda: bn_type.width)) if bn_type is not None else None
-        size = size if size is not None and 0 < size <= U64_MAX else 0
-        type_name = ctx.type_key(bn_type)
-        if not size and type_name is not None:
-            size = _type_size(ctx.registry, type_name)
-        if ctx.spec.max_address < U64_MAX:
-            # A variable that runs past the end of a narrower address space (a 4 GiB array in a 32-bit view) is cut
-            # at its end, so that one symbol cannot make the whole ELF export fail.
-            size = max(0, min(size, ctx.spec.max_address + 1 - (address + ctx.link_shift), ctx.spec.max_address))
-        if type_name is None:
-            type_name = ctx.blob_type(size)
-        ctx.add(name, address, size=size, kind=SymbolKind.OBJECT, type_name=type_name, binding=_binding(bn_symbol),
-                scope=names.scope, debug_name=names.debug_name, linkage_name=names.linkage_name)
+        size, type_name = ctx.converting(lambda address=address, bn_type=bn_type: _data_type(ctx, address, bn_type))
+        if ctx.add(name, address, size=size, kind=SymbolKind.OBJECT, type_name=type_name,
+                   binding=_binding(bn_symbol), scope=names.scope, debug_name=names.debug_name,
+                   linkage_name=names.linkage_name) is not None:
+            _note_scope(ctx, names)
+
+
+def _data_type(ctx: _Collector, address: int, bn_type: Any) -> tuple[int, str | None]:
+    """Size and type name of the data at ``address`` (its type, or a byte array when that cannot be described)."""
+    size = _int(_safe(lambda: bn_type.width)) if bn_type is not None else None
+    size = size if size is not None and 0 < size <= U64_MAX else 0
+    type_name = ctx.type_key(bn_type, counted=False)  # counted once with the byte-array fallback by the caller
+    if not size and type_name is not None:
+        size = _type_size(ctx.registry, type_name)
+    if ctx.spec.max_address < U64_MAX:
+        # A variable that runs past the end of a narrower address space (a 4 GiB array in a 32-bit view) is cut
+        # at its end, so that one symbol cannot make the whole ELF export fail.
+        clipped = max(0, min(size, ctx.spec.max_address + 1 - (address + ctx.link_shift), ctx.spec.max_address))
+        if clipped < size:
+            ctx.note("data_size")
+        size = clipped
+    if type_name is None:
+        type_name = ctx.blob_type(size)
+    return size, type_name
 
 
 def _type_size(registry: dict[str, TypeInfo], name: str) -> int:
@@ -1296,7 +1373,8 @@ def collect(bv: Any, options: ExportOptions | None = None, *, progress: Progress
         symbols, normalize_types(used), spec, base, ctx.skipped, layout, origin, file_origin,
         entry - origin if entry is not None and entry >= origin else None, identity, tuple(ctx.details),
         tuple(sorted(ctx.excluded.items())), sanitize_name(label) or DEFAULT_CU_NAME,
-        sanitize_name(directory) if directory and (directory.startswith("/") or ":" in directory) else None)
+        sanitize_name(directory) if directory and (directory.startswith("/") or ":" in directory) else None,
+        tuple(sorted(ctx.incomplete.items())))
 
 
 def _used_types(symbols: Iterable[Symbol], registry: dict[str, TypeInfo]) -> list[TypeInfo]:
@@ -1536,9 +1614,11 @@ def _lldb_attaches(collection: Collection) -> bool:
 
 def _report(paths: Sequence[str], collection: Collection, options: ExportOptions, *, types_supported: bool,
             instructions: Sequence[str] = ()) -> ExportReport:
+    # The cuts concern sizes, ranges, types, prototypes and scopes, none of which a linker map records.
     return ExportReport(tuple(paths), collection.function_count, collection.object_count,
                         len(collection.types) if options.include_dwarf and types_supported else 0, collection.skipped,
-                        types_supported and options.include_dwarf, collection.skipped_details, tuple(instructions))
+                        types_supported and options.include_dwarf, collection.skipped_details, tuple(instructions),
+                        collection.incomplete if types_supported else ())
 
 
 def _relative(offset: int) -> str:
@@ -1619,16 +1699,17 @@ def export_linker_map(bv: Any, path: str, options: ExportOptions | None = None, 
     collection = _collect_for_export(bv, options, progress, allow_empty)
     if progress is not None:
         progress("writing the linker map")
-    write_file_atomic(path, _map_text(bv, collection).encode("utf-8"))
+    write_file_atomic(path, _map_text(bv, collection, options).encode("utf-8"))
     notes = ["Sections are numbered after the binary's own sections; symbols outside them are listed in section "
              "`0000` with their absolute address. The `Rva+Base` column holds every symbol's absolute address."]
     return _report([os.path.abspath(path)], collection, options, types_supported=False, instructions=notes)
 
 
-def _map_text(bv: Any, collection: Collection) -> str:
+def _map_text(bv: Any, collection: Collection, options: ExportOptions) -> str:
     return write_linker_map(collection.symbols, collection.link_origin, module_name=module_name(bv),
                             bits=collection.arch.bits, sections=collection.sections, entry=collection.entry,
-                            preferred_base=collection.file_image_base)
+                            preferred_base=collection.file_image_base,
+                            decorated_names=options.map_decorated_names)
 
 
 def export_bundle(bv: Any, directory: str, options: ExportOptions | None = None, *, runtime_base: int | None = None,
@@ -1656,7 +1737,7 @@ def export_bundle(bv: Any, directory: str, options: ExportOptions | None = None,
               "image_offset": collection.image_offset, "file_base": collection.link_origin}
     outputs = [
         (elf_path, _symbol_file_bytes(collection, collection.link_origin, options)),
-        (map_path, _map_text(bv, collection).encode("utf-8")),
+        (map_path, _map_text(bv, collection, options).encode("utf-8")),
         (gdb_path, gdb_script(collection.symbols, runtime, build_id_path=(
             identity.gdb_build_id_path if identity is not None and identity.format == "elf" else None),
             **common).encode("utf-8")),

@@ -339,3 +339,24 @@ def test_symbols_from_map_counts_what_it_skips():
     assert symbols_from_map(parsed, with_skipped=True) == (symbols_from_map(parsed), 0)  # <absolute> is no address
     long_name = LinkerMap(None, 0, (), (MapPublic(1, 0, "x" * 20000, 0x10, True, "", False),), None)
     assert symbols_from_map(long_name, with_skipped=True) == ((), 1)
+
+
+def test_decorated_names_list_msvc_linkage_names_only_when_asked():
+    """``link.exe /MAP`` lists decorated MSVC names; the default keeps the exported (demangled) names."""
+    symbols = [
+        Symbol("public: void __cdecl Foo::bar(int)", 0x1000, 0x10, linkage_name="?bar@Foo@@QEAAXH@Z"),
+        Symbol("_ZN3foo3barEv", 0x1010, 0x10, linkage_name="_ZN3foo3barEv"),
+        Symbol("foo::baz()", 0x1020, 0x10, linkage_name="_ZN3foo3bazEv"),
+        Symbol("plain", 0x1030, 0x10),
+        Symbol("Foo::count", 0x3000, 4, OBJECT, linkage_name="?count@Foo@@2HA"),
+    ]
+    default = write_linker_map(symbols, 0x140000000)
+    assert default == write_linker_map(symbols, 0x140000000, decorated_names=False)
+    assert "public:_void___cdecl_Foo::bar(int)" in default and "?bar@Foo@@" not in default
+    decorated = write_linker_map(symbols, 0x140000000, decorated_names=True)
+    names = [public.name for public in parse_linker_map(decorated).publics]
+    assert names == ["?bar@Foo@@QEAAXH@Z", "_ZN3foo3barEv", "foo::baz()", "plain", "?count@Foo@@2HA"]
+    assert decorated.count("\n") == default.count("\n")  # only the listed names change
+    parsed = {public.name: public for public in parse_linker_map(decorated).publics}
+    assert parsed["?bar@Foo@@QEAAXH@Z"].address == 0x140001000 and parsed["?bar@Foo@@QEAAXH@Z"].is_function
+    assert parsed["?count@Foo@@2HA"].address == 0x140003000 and not parsed["?count@Foo@@2HA"].is_function

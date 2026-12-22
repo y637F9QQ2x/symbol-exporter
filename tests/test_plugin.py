@@ -362,3 +362,27 @@ def test_export_task_progress_and_cancellation():
     assert task.outcome == "cancelled" and task.report is None and task.error is None
     assert bn.MESSAGES == [] and bn.REPORTS == []
     assert any("cancelled; no files were written" in text for _, text in bn.LOG)
+
+
+def test_decorated_map_names_setting_is_off_by_default_and_loaded(registered, view):
+    settings = dict(plugin.SETTINGS)
+    assert settings["symbol_exporter.mapDecoratedNames"]["default"] is False
+    assert "link.exe /MAP" in settings["symbol_exporter.mapDecoratedNames"]["description"]
+    assert plugin.load_options(view).map_decorated_names is False
+    bn.Settings().set_bool("symbol_exporter.mapDecoratedNames", True)
+    assert plugin.load_options(view) == bn_adapter.ExportOptions(map_decorated_names=True)
+
+
+def test_export_task_warns_about_details_cut_by_limits():
+    task = plugin.ExportTask("exporting", lambda progress: bn_adapter.ExportReport(
+        ("x",), 1, 0, 0, 0, incomplete=(("ranges", 2), ("params", 1))))
+    task.start()
+    assert task.outcome == "done"
+    assert [level for level, _ in bn.LOG] == ["info", "warn"]
+    text = bn.LOG[-1][1]
+    assert text.startswith("Symbol Exporter: described incompletely (format or work limits): ")
+    assert "separate address ranges, described by their entry chunk only: 2" in text
+    assert "parameters, exported without a prototype: 1" in text
+    clean = plugin.ExportTask("exporting", lambda progress: bn_adapter.ExportReport(("x",), 1, 0, 0, 0))
+    clean.start()
+    assert [level for level, _ in bn.LOG] == ["info", "warn", "info"]

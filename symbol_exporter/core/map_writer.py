@@ -35,7 +35,10 @@ from the symbols (see :func:`~.layout.plan_sections`) and numbered instead.
 ``Rva+Base`` is the absolute address and ``f`` marks functions; local symbols
 are listed under "Static symbols".  The map format has no per-symbol sizes or
 types.  Names are written with whitespace and non-printable characters
-replaced by ``_`` because the format is whitespace-delimited.
+replaced by ``_`` because the format is whitespace-delimited.  With
+``decorated_names``, a symbol whose linkage name is MSVC-decorated
+(``?bar@Foo@@QEAAXH@Z``) is listed under that name, as ``link.exe /MAP``
+lists it, instead of its demangled name.
 
 :func:`parse_linker_map` reads this layout (and IDA-style maps without the
 ``Rva+Base`` column) line by line; unrecognised lines are skipped.
@@ -52,6 +55,7 @@ from .errors import ExportError, ParseError, guard_parser
 from .derived import is_mapping_symbol
 from .layout import Section, SectionKind, plan_sections
 from .models import Symbol, SymbolBinding, SymbolKind, normalize_symbols, validate_name
+from .names import mangling_scheme
 
 __all__ = [
     "DEFAULT_MODULE_NAME",
@@ -88,7 +92,8 @@ def map_name(text: str) -> str:
 
 def write_linker_map(symbols: Iterable[Symbol], base: int = 0, *, module_name: str = DEFAULT_MODULE_NAME,
                      bits: int = 64, object_name: str = DEFAULT_OBJECT_NAME, sections: Sequence[Section] | None = None,
-                     entry: int | None = None, preferred_base: int | None = None) -> str:
+                     entry: int | None = None, preferred_base: int | None = None,
+                     decorated_names: bool = False) -> str:
     """Return a linker map listing ``symbols`` at ``base + symbol.addr``.
 
     ``bits`` (32 or 64) sets the width of the address columns.  ``sections``
@@ -97,6 +102,9 @@ def write_linker_map(symbols: Iterable[Symbol], base: int = 0, *, module_name: s
     ``entry`` is the entry point's offset from ``base``.  ``preferred_base``
     (default ``base``) is the "Preferred load address", the image base when
     ``base`` is a lower origin.  Labels and mapping symbols are left out.
+    ``decorated_names`` lists symbols with an MSVC-decorated linkage name
+    under that name (as ``link.exe /MAP`` does) instead of their demangled
+    name; other names are unchanged.
     """
     normalized = [symbol for symbol in normalize_symbols(symbols)
                   if symbol.kind is not SymbolKind.LABEL and not is_mapping_symbol(symbol)]
@@ -140,7 +148,7 @@ def write_linker_map(symbols: Iterable[Symbol], base: int = 0, *, module_name: s
             raise ExportError(f"symbol {symbol.name!r} address {address:#x} does not fit {bits} bits")
         number, offset = _locate(numbered, starts, symbol.addr, base)
         flag = "f" if symbol.kind is SymbolKind.FUNC else " "
-        line = (f" {number:04x}:{offset:08x}       {map_name(symbol.name):<26} "
+        line = (f" {number:04x}:{offset:08x}       {map_name(_listed_name(symbol, decorated_names)):<26} "
                 f"{address:0{width}x} {flag}   {obj}")
         (statics if symbol.binding is SymbolBinding.LOCAL else lines).append(line)
     if entry is not None:
@@ -152,6 +160,14 @@ def write_linker_map(symbols: Iterable[Symbol], base: int = 0, *, module_name: s
         lines += ["", " Static symbols", ""] + statics
     lines.append("")
     return "\n".join(lines) + "\n"
+
+
+def _listed_name(symbol: Symbol, decorated: bool) -> str:
+    """The name a map lists: the MSVC-decorated linkage name when ``decorated`` and there is one."""
+    linkage = symbol.linkage_name
+    if decorated and linkage is not None and mangling_scheme(linkage) == "msvc":
+        return linkage
+    return symbol.name
 
 
 def _locate(numbered: Sequence[Section], starts: list[int], offset: int, base: int) -> tuple[int, int]:

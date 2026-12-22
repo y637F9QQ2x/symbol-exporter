@@ -1566,3 +1566,134 @@ def test_a_deep_shared_unnamed_type_is_not_rewalked_for_every_use(monkeypatch):
     collection = collect(bv)
     assert calls[0] < 2_000  # was 4 x 200,000 (the step limit), producing nothing more
     assert all(symbol.type_name is not None for symbol in collection.symbols)
+
+
+# -- details cut by format or work limits are reported, never silent ---------------------------------------
+
+
+def _limits_view():
+    bv = make_view(size=0x20000, filename="/x/app")
+    chunks = [(0x401000 + index * 0x10, 0x401000 + index * 0x10 + 8) for index in range(MAX_RANGES + 904)]
+    bv.add_function(0x401000, "many_chunks", address_ranges=chunks)
+    bv.add_function(0x41F000, "wide", size=8,
+                    params=[(T.int(4), f"p{index}") for index in range(MAX_PARAMETERS + 76)])
+    qualified = "::".join(f"n{index}" for index in range(MAX_SCOPE_DEPTH + 6)) + "::deep"
+    bv.add_function(0x41F100, "_ZN2n04deepEv", full_name=qualified + "()", short_name=qualified, size=8)
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 0x41F200, qualified[:-4] + "value",
+                                    raw_name="_ZN2n05valueE"))
+    return bv
+
+
+def test_format_limit_cuts_are_counted_and_reported(tmp_path):
+    bv = _limits_view()
+    collection = collect(bv)
+    assert collection.skipped == 0
+    assert dict(collection.incomplete) == {"ranges": 1, "params": 1, "scope": 2}
+    report = export_symbol_file(bv, str(tmp_path / "app.elf"))
+    assert report.incomplete == collection.incomplete
+    lines = report.incomplete_lines()
+    assert len(lines) == 3
+    assert any(f"more than {MAX_RANGES} separate address ranges" in line and line.endswith(": 1") for line in lines)
+    assert any(f"more than {MAX_PARAMETERS} parameters" in line and line.endswith(": 1") for line in lines)
+    assert any(f"deeper than {MAX_SCOPE_DEPTH} namespaces" in line and line.endswith(": 2") for line in lines)
+    text = report.markdown()
+    assert "Described incompletely (format or work limits):" in text
+    assert all(f"* {line}" in text for line in lines)
+    bundle = export_bundle(bv, str(tmp_path))
+    assert bundle.incomplete == collection.incomplete
+    # A linker map records none of these details, so its report has nothing to add.
+    linker = export_linker_map(bv, str(tmp_path / "app.map"))
+    assert linker.incomplete == () and "Described incompletely" not in linker.markdown()
+    # Without DWARF, prototypes and scopes are not written, so only the range cut (symbol table chunks) counts.
+    assert dict(collect(bv, ExportOptions(include_dwarf=False)).incomplete) == {"ranges": 1}
+
+
+def test_a_complete_export_reports_no_cuts(view, tmp_path):
+    assert collect(view).incomplete == ()
+    report = export_symbol_file(view, str(tmp_path / "x.elf"))
+    assert report.incomplete == () and report.incomplete_lines() == []
+    assert "Described incompletely" not in report.markdown()
+
+
+def test_type_depth_cuts_are_counted_as_a_lower_bound():
+    bv = make_view()
+    deeper = T.int(4)
+    for _ in range(bn_adapter._MAX_TYPE_DEPTH + 5):
+        deeper = T.pointer(bv.arch, deeper)
+    bv.add_function(0x401000, "main", size=0x10, return_type=deeper)
+    bv.define_user_data_var(0x403000, deeper, "chain")
+    bv.define_user_data_var(0x403100, T.int(4), "plain")
+    collection = collect(bv)
+    assert dict(collection.incomplete) == {"type_cut": 2}
+    report = ExportReport(("x",), 1, 2, 3, 0, incomplete=collection.incomplete)
+    (line,) = report.incomplete_lines()
+    assert f"deeper than {bn_adapter._MAX_TYPE_DEPTH} levels" in line and line.endswith("at least 2")
+    assert dict(collect(bv, ExportOptions(include_dwarf=False)).incomplete) == {}
+
+
+def test_a_full_type_table_is_counted(monkeypatch):
+    bv = make_view()
+    bv.add_function(0x401000, "main", size=0x10, return_type=T.int(4))
+    bv.define_user_data_var(0x403000, T.int(2), "short_value")
+    bv.define_user_data_var(0x403100, bn.Type(bn.TypeClass.VarArgsTypeClass, 12, "opaque"), "blob")
+    monkeypatch.setattr(bn_adapter, "MAX_TYPES", 1)
+    collection = collect(bv)
+    # main's int32_t fills the table; the int16_t and the byte array for the opaque blob are refused.
+    assert dict(collection.incomplete) == {"type_table_full": 2}
+    by_name = {symbol.name: symbol for symbol in collection.symbols}
+    assert by_name["main"].type_name == "int32_t" and by_name["short_value"].type_name is None
+    assert by_name["blob"].type_name is None
+    (line,) = ExportReport(("x",), 1, 2, 1, 0, incomplete=collection.incomplete).incomplete_lines()
+    assert "type table reached its limit" in line and line.endswith("at least 2")
+
+
+def test_data_cut_at_the_end_of_the_address_space_is_counted():
+    bv = make_view("x86")
+    bv.add_function(0x401000, "main", size=0x40)
+    bv.define_user_data_var(0x402000, T.array(T.char(), 0x100000000), "huge")
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 0xFFFFFF00, "tail"))
+    bv.define_user_data_var(0xFFFFFF00, T.array(T.char(), 0x200), "tail")
+    bv.define_user_data_var(0x403000, T.int(4), "fits")
+    assert dict(collect(bv).incomplete) == {"data_size": 2}
+
+
+def test_report_ignores_unknown_or_empty_cut_kinds():
+    report = ExportReport(("x",), 1, 0, 0, 0, incomplete=(("future_kind", 3), ("ranges", 0)))
+    assert report.incomplete_lines() == [] and "Described incompletely" not in report.markdown()
+    assert set(bn_adapter._INCOMPLETE_TEXT) == {"type_cut", "type_table_full", "ranges", "params", "scope",
+                                                "data_size"}
+    for text in bn_adapter._INCOMPLETE_TEXT.values():
+        assert text.format(count=7).endswith("7") and text.isascii()
+
+
+# -- decorated MSVC names in linker maps (opt-in) ----------------------------------------------------------------
+
+
+def _msvc_view():
+    bv = make_view(filename="/samples/app.exe")
+    bv.add_function(0x401000, "?bar@Foo@@QEAAXH@Z", full_name="public: void __cdecl Foo::bar(int)",
+                    short_name="Foo::bar", size=0x10)
+    bv.add_function(0x401010, "_ZN3foo3barEv", full_name="foo::bar()", short_name="foo::bar", size=0x10)
+    bv.add_function(0x401020, "plain", size=0x10)
+    return bv
+
+
+def test_linker_map_lists_decorated_msvc_names_only_when_enabled(tmp_path):
+    bv = _msvc_view()
+    default_path, decorated_path = tmp_path / "default.map", tmp_path / "decorated.map"
+    export_linker_map(bv, str(default_path))
+    export_linker_map(bv, str(decorated_path), ExportOptions(map_decorated_names=True))
+    default = [public.name for public in parse_linker_map(default_path.read_text(encoding="utf-8")).publics]
+    decorated = [public.name for public in parse_linker_map(decorated_path.read_text(encoding="utf-8")).publics]
+    assert "Foo::bar(int)" in default and "?bar@Foo@@QEAAXH@Z" not in default
+    assert decorated == [("?bar@Foo@@QEAAXH@Z" if name == "Foo::bar(int)" else name) for name in default]
+    assert "_ZN3foo3barEv" in decorated and "plain" in decorated
+    # The bundle's map follows the setting; its ELF symbol file does not change.
+    plain_dir, decorated_dir = tmp_path / "plain", tmp_path / "dec"
+    plain_dir.mkdir()
+    decorated_dir.mkdir()
+    export_bundle(bv, str(plain_dir))
+    export_bundle(bv, str(decorated_dir), ExportOptions(map_decorated_names=True))
+    assert (plain_dir / "app.exe.sym.elf").read_bytes() == (decorated_dir / "app.exe.sym.elf").read_bytes()
+    assert "?bar@Foo@@QEAAXH@Z" in (decorated_dir / "app.exe.map").read_text(encoding="utf-8")
+    assert "?bar@Foo@@QEAAXH@Z" not in (plain_dir / "app.exe.map").read_text(encoding="utf-8")

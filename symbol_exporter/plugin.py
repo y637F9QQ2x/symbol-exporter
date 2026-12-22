@@ -73,6 +73,14 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
         "description": "Also export local code labels as STT_NOTYPE symbols. Without DWARF, GDB may then show a "
                        "label instead of the function name in backtraces.",
     }),
+    _setting("mapDecoratedNames", {
+        "title": "Decorated MSVC Names in Linker Maps",
+        "type": "boolean",
+        "default": False,
+        "description": "List MSVC C++ functions and data in linker maps under their decorated names (?bar@Foo@@...), "
+                       "as link.exe /MAP does, instead of their demangled names. Other names and the ELF symbol "
+                       "file are unchanged.",
+    }),
     _setting("verifyLimit", {
         "title": "Script Verification Lookups",
         "type": "number",
@@ -128,6 +136,7 @@ def load_options(bv: Any = None) -> bn_adapter.ExportOptions:
         verify_limit=limit,
         include_import_stubs=flag("symbol_exporter.includeImportStubs", defaults.include_import_stubs),
         include_local_labels=flag("symbol_exporter.includeLocalLabels", defaults.include_local_labels),
+        map_decorated_names=flag("symbol_exporter.mapDecoratedNames", defaults.map_decorated_names),
     )
 
 
@@ -219,6 +228,9 @@ class ExportTask(BackgroundTaskThread):
         if report.skipped:
             details = "; ".join(report.skipped_details)
             log_warn(f"{TITLE}: {report.skipped} entries could not be exported" + (f": {details}" if details else ""))
+        incomplete = report.incomplete_lines()
+        if incomplete:
+            log_warn(f"{TITLE}: described incompletely (format or work limits): " + "; ".join(incomplete))
         binaryninja.show_markdown_report(f"{TITLE}: {self.title}", report.markdown(), report.markdown())
 
     def _fail(self, error: str, text: str) -> None:
