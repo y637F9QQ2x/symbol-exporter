@@ -304,9 +304,15 @@ def image_base(bv: Any) -> int:
 
 
 def analysis_running(bv: Any) -> bool:
-    """True while Binary Ninja's auto-analysis of ``bv`` is still in progress."""
+    """True while Binary Ninja's auto-analysis of ``bv`` is in one of its active phases.
+
+    ``HoldState`` (analysis held or auto-analysis disabled) and ``InitialState``
+    (analysis never started) do not move to ``IdleState`` by themselves, so
+    they do not count as running: waiting for them would never finish.
+    """
     state = _safe(lambda: bv.analysis_progress.state)
-    return state is not None and state != AnalysisState.IdleState
+    return state is not None and state in (AnalysisState.DiscoveryState, AnalysisState.DisassembleState,
+                                           AnalysisState.AnalyzeState, AnalysisState.ExtendedAnalyzeState)
 
 
 def view_identity(bv: Any) -> BinaryIdentity | None:

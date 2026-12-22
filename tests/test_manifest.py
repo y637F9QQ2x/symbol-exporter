@@ -94,7 +94,7 @@ def test_longdescription_is_shown_instead_of_the_readme(manifest):
 def test_version(manifest):
     from symbol_exporter import __version__
 
-    assert manifest["version"] == "1.0.2" == __version__
+    assert manifest["version"] == "1.0.3" == __version__
     assert VERSION_RE.match(manifest["version"])
     project = re.search(r"^\[project\]\n(.*?)(?:^\[|\Z)", _read("pyproject.toml"), re.M | re.S)
     assert project is not None
@@ -151,6 +151,7 @@ def test_pyproject_configures_only_the_development_tools():
 def test_workflows():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()  # scarce macOS runners get cancelled under load and fail the run
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci and "python -m coverage report" in ci
     release = _read(os.path.join(".github", "workflows", "release.yml"))

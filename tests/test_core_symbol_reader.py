@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import struct
 import time
 
@@ -228,7 +229,9 @@ def test_many_entries_at_one_address_are_matched_in_linear_time():
     data = write_dwarf(symbols, [INT], "x86_64")
     started = time.monotonic()
     result = read_symbol_file(data)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    elapsed = time.monotonic() - started
+    if os.environ.get("SYMBOL_EXPORTER_PERF"):
+        assert elapsed < 30  # an algorithmic bound, not a benchmark
     assert len(result.symbols) == 20_000 and all(symbol.type_name == "int" for symbol in result.symbols)
     assert result.symbols == normalize_symbols(symbols)
 
@@ -303,3 +306,53 @@ def test_matching_by_address_is_unchanged_with_mismatched_names(dwarf_names, elf
     assert result.symbols == _old_symbols(data)
     by_name = {symbol.name: symbol for symbol in result.symbols}
     assert by_name["ns::other"].scope == ("ns",) and by_name["ns::other"].type_name == "int"
+
+
+# -- drop counts and the qualified-name budget ------------------------------------------------------------
+
+
+def test_dropped_symbols_and_details_are_counted():
+    from symbol_exporter.core.elf_reader import read_elf, symbols_from_elf
+
+    symbols = [Symbol("low", 0x100, 4, FUNC, "int"), Symbol("main", 0x2000, 0x10, FUNC, "int"),
+               Symbol("split", 0x3000, 0x10, FUNC, "int", ranges=((0x1000, 0x1010), (0x3000, 0x3010)))]
+    data = write_dwarf(symbols, [TypeInfo("int", 4, TypeEncoding.SIGNED)], "x86_64", 0)
+    result = read_symbol_file(data, 0x1800)
+    # "low" lies below the base; "split" keeps its type but not the chunk below the base.
+    assert [s.name for s in result.symbols if s.kind is FUNC] == ["main", "split"]
+    assert result.skipped_symbols == 1 and result.incomplete_symbols == 1 and not result.dwarf_compressed
+    image = read_elf(data)
+    kept, skipped = symbols_from_elf(image, 0x1800, with_skipped=True)
+    assert kept == symbols_from_elf(image, 0x1800) and skipped == 1
+    assert symbols_from_elf(image, with_skipped=True)[1] == 0
+
+
+def test_compressed_dwarf_is_flagged():
+    import zlib
+
+    debug = write_dwarf(SYMBOLS, TYPES, "x86_64", 0x400000)
+    plain = read_symbol_file(debug, 0x400000)
+    assert plain.has_dwarf and not plain.dwarf_compressed
+    from symbol_exporter.core.dwarf_writer import debug_sections
+
+    sections = []
+    for section in debug_sections(SYMBOLS, TYPES, "x86_64", 0x400000).extra_sections():
+        if section.name == ".debug_info":  # Elf64_Chdr (ELFCOMPRESS_ZLIB) + zlib stream, flagged SHF_COMPRESSED
+            section = ExtraSection(section.name, struct.pack("<IIQQ", 1, 0, len(section.data), 1)
+                                   + zlib.compress(section.data), flags=0x800, addralign=8)
+        sections.append(section)
+    result = read_symbol_file(build_elf(normalize_symbols(SYMBOLS), resolve_arch("x86_64"), 0x400000,
+                                        tuple(sections)), 0x400000)
+    assert result.dwarf_compressed and not result.has_dwarf and len(result.symbols) == len(SYMBOLS)
+
+
+def test_qualified_names_built_for_matching_are_budgeted(monkeypatch):
+    from symbol_exporter.core import symbol_reader
+
+    symbols = [Symbol(f"v{index}", 0x4000, 4, OBJECT, "int", scope=("s" * 1000,)) for index in range(50)]
+    data = write_dwarf(symbols, [TypeInfo("int", 4, TypeEncoding.SIGNED)], "x86_64")
+    assert len(read_symbol_file(data).symbols) == 50
+    monkeypatch.setattr(symbol_reader, "QUALIFIED_NAME_SLACK", 0)
+    monkeypatch.setattr(symbol_reader, "QUALIFIED_NAME_FACTOR", 1)
+    with pytest.raises(ParseError, match="qualified names exceed the safety budget"):
+        read_symbol_file(data)

@@ -323,7 +323,8 @@ def _read_symbols(sections: tuple[ElfSection, ...], header: ElfHeader,
 _BINDINGS = MappingProxyType({ef.STB_LOCAL: SymbolBinding.LOCAL, ef.STB_WEAK: SymbolBinding.WEAK})
 
 
-def symbols_from_elf(image: ElfImage, base: int = 0, *, labels: bool = False) -> tuple[Symbol, ...]:
+def symbols_from_elf(image: ElfImage, base: int = 0, *, labels: bool = False,
+                     with_skipped: bool = False) -> tuple[Symbol, ...] | tuple[tuple[Symbol, ...], int]:
     """Convert the defined ``STT_FUNC``/``STT_OBJECT`` symbols back into :class:`Symbol` objects.
 
     Addresses become offsets from ``base``; symbols below ``base``, undefined
@@ -332,13 +333,21 @@ def symbols_from_elf(image: ElfImage, base: int = 0, *, labels: bool = False) ->
     ``STB_LOCAL`` and ``STB_WEAK`` become the matching :class:`SymbolBinding`
     (anything else is global).  With ``labels``, ``STT_NOTYPE`` symbols that
     belong to a section (code labels, mapping symbols) are returned as
-    :attr:`SymbolKind.LABEL` symbols too.
+    :attr:`SymbolKind.LABEL` symbols too.  With ``with_skipped``, the result
+    is ``(symbols, skipped)``, where ``skipped`` counts the defined symbols
+    left out because they lie below ``base`` or have invalid names.
     """
     if not isinstance(image, ElfImage):
         raise TypeError("image must be an ElfImage")
     if isinstance(base, bool) or not isinstance(base, int) or base < 0:
         raise ExportError("base must be a non-negative integer")
+    symbols, skipped = _symbols_from_elf(image, base, labels)
+    return (symbols, skipped) if with_skipped else symbols
+
+
+def _symbols_from_elf(image: ElfImage, base: int, labels: bool) -> tuple[tuple[Symbol, ...], int]:
     arm = image.machine == EM_ARM
+    skipped = 0
     result = []
     for elf_symbol in image.symbols:
         if elf_symbol.type == ef.STT_FUNC:
@@ -359,13 +368,15 @@ def symbols_from_elf(image: ElfImage, base: int = 0, *, labels: bool = False) ->
             value &= ~1
             thumb = True
         if value < base:
+            skipped += 1
             continue
         binding = _BINDINGS.get(elf_symbol.bind, SymbolBinding.GLOBAL)
         try:
             result.append(Symbol(elf_symbol.name, value - base, elf_symbol.size, kind, thumb=thumb, binding=binding))
         except ExportError:
+            skipped += 1
             continue
-    return normalize_symbols(result)
+    return normalize_symbols(result), skipped
 
 
 def read_build_id(image: ElfImage) -> bytes | None:

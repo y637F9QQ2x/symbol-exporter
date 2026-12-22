@@ -243,6 +243,19 @@ def test_commands_offer_to_wait_for_analysis(registered, tmp_path, monkeypatch, 
     assert (tmp_path / "out.map").exists() is started
 
 
+@pytest.mark.parametrize("state", [bn.AnalysisState.HoldState, bn.AnalysisState.InitialState])
+def test_held_analysis_does_not_offer_to_wait(registered, tmp_path, monkeypatch, state):
+    bv = bn.BinaryView(b"\x00" * 0x4000, 0x10000, arch=bn.Architecture["x86_64"], analysis_state=state)
+    bv.add_function(0x11000, "main", size=4)
+    clock = AnalysisClock(bv, busy=10 ** 9)  # a held analysis never becomes idle by itself
+    monkeypatch.setattr(plugin, "_sleep", clock)
+    bn.queue_response("save_filename", str(tmp_path / "out.map"))
+    task = plugin.export_linker_map_command(bv)
+    assert task is not None and clock.sleeps == 0
+    assert not any("still analysing" in message[1] for message in bn.MESSAGES)
+    assert (tmp_path / "out.map").exists()
+
+
 def test_waiting_for_analysis_can_be_cancelled(registered, tmp_path, monkeypatch):
     bv = bn.BinaryView(b"\x00" * 0x4000, 0x10000, arch=bn.Architecture["x86_64"],
                        analysis_state=bn.AnalysisState.AnalyzeState)

@@ -18,6 +18,8 @@ from . import dwarf_format as dw
 from .byte_reader import Budget, ByteReader, as_bytes, cstring_at
 from .errors import ExportError, ParseError, guard_parser
 from .models import (
+    MAX_NAME_BYTES,
+    MAX_PARAMETERS,
     MAX_SCOPE_DEPTH,
     Enumerator,
     Member,
@@ -68,6 +70,10 @@ ABBREV_FACTOR = 2
 #: Range list entries decoded (or reused from the cache) may total this many per two bytes of ``.debug_ranges``
 #: (subprograms sharing one list, or pointing into the middle of one).
 RANGE_FACTOR = 2
+#: Type keys built by the summary (qualified and derived type names) may total this many characters per byte of
+#: ``.debug_info`` (plus slack); a 5-byte pointer entry to a long name would otherwise cost a 16 KiB string.
+KEY_FACTOR = 64
+KEY_SLACK = 1 << 20
 BUDGET_SLACK = 1 << 16
 
 
@@ -163,8 +169,9 @@ class DwarfFunction:
     ranges: tuple[tuple[int, int], ...] = ()
 
     @property
-    def qualified_name(self) -> str:
-        return "::".join(self.scope + (self.name,))
+    def qualified_name(self) -> str | None:
+        """``scope::name`` (``None`` when longer than :data:`~.models.MAX_NAME_BYTES`, so no symbol has it)."""
+        return _qualified(self.scope, self.name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,15 +184,45 @@ class DwarfVariable:
     external: bool = False
 
     @property
-    def qualified_name(self) -> str:
-        return "::".join(self.scope + (self.name,))
+    def qualified_name(self) -> str | None:
+        """``scope::name`` (``None`` when longer than :data:`~.models.MAX_NAME_BYTES`, so no symbol has it)."""
+        return _qualified(self.scope, self.name)
+
+
+def _joined_length(scope: tuple[str, ...], name: str) -> int:
+    """Characters in ``"::".join(scope + (name,))`` (a lower bound on its UTF-8 size), without building it."""
+    return sum(len(part) for part in scope) + 2 * len(scope) + len(name)
+
+
+def _qualified(scope: tuple[str, ...], name: str) -> str | None:
+    if not scope:
+        return name
+    if _joined_length(scope, name) > MAX_NAME_BYTES:
+        return None  # longer than any valid name: never built
+    return "::".join(scope + (name,))
 
 
 @dataclass(frozen=True, slots=True)
 class DwarfSummary:
+    """The summary, with counts of what it had to leave out (callers report them as "at least N").
+
+    * ``skipped_types`` - type entries that got no :class:`TypeInfo` (unnamed or unresolvable references,
+      cycles, names over the length limit, records that do not validate, or types pruned with them);
+    * ``skipped_entries`` - subprograms and variables dropped because their name or address uses a form this
+      reader does not resolve (``DW_FORM_strx``/``addrx``, ``DW_OP_addrx``, ``strp`` without ``.debug_str``,
+      or a DWARF 5 range list as the only address);
+    * ``skipped_ranges`` - subprograms whose ``DW_AT_ranges`` were not decoded (DWARF 5 ``.debug_rnglists``);
+    * ``truncated_scopes`` - namespaces and classes nested deeper than :data:`~.models.MAX_SCOPE_DEPTH`,
+      whose names are left out of their contents' scopes.
+    """
+
     functions: tuple[DwarfFunction, ...]
     variables: tuple[DwarfVariable, ...]
     types: tuple[TypeInfo, ...]
+    skipped_types: int = 0
+    skipped_entries: int = 0
+    skipped_ranges: int = 0
+    truncated_scopes: int = 0
 
 
 # -- abbreviation tables -----------------------------------------------------------
@@ -532,12 +569,24 @@ MAX_TYPE_NESTING = 64
 MAX_POINTER_CHAIN = MAX_TYPE_NESTING
 #: Most entries one ``.debug_ranges`` list may have.
 MAX_RANGE_ENTRIES = 65536
+#: ``DW_OP_addrx`` and ``DW_OP_GNU_addr_index``: an address taken from ``.debug_addr``.
+_ADDRESS_INDEX_OPS = frozenset({b"\xa1", b"\xfb"})
 
 
-def _walk(units: Sequence[CompileUnit]):
+#: Characters :func:`~.models.derived_type_name` appends to a modifier's target.
+_SUFFIX_LENGTHS = MappingProxyType({TypeEncoding.POINTER: 1, TypeEncoding.CONST: 6, TypeEncoding.VOLATILE: 9})
+_ANONYMOUS_SCOPES = MappingProxyType({dw.DW_TAG_namespace: "(anonymous namespace)",
+                                       dw.DW_TAG_structure_type: "(anonymous struct)",
+                                       dw.DW_TAG_class_type: "(anonymous class)",
+                                       dw.DW_TAG_union_type: "(anonymous union)"})
+
+
+def _walk(units: Sequence[CompileUnit], truncated: list[int] | None = None):
     """Yield ``(unit, die, scope)`` for every DIE, depth first, without recursion.
 
-    ``scope`` holds the names of the enclosing namespaces and classes.
+    ``scope`` holds the names of the enclosing namespaces and classes.  Scopes
+    nested deeper than :data:`MAX_SCOPE_DEPTH` are not added; each one is
+    counted in ``truncated[0]`` when given.
     """
     for unit in units:
         stack: list[tuple[DIE, tuple[str, ...]]] = [(die, ()) for die in reversed(unit.dies)]
@@ -548,7 +597,9 @@ def _walk(units: Sequence[CompileUnit]):
             if die.tag in _SCOPE_TAGS:
                 name = _string(die.get(dw.DW_AT_name))
                 if len(scope) < MAX_SCOPE_DEPTH:
-                    inner = scope + (name if name is not None else "(anonymous namespace)",)
+                    inner = scope + (name if name is not None else _ANONYMOUS_SCOPES[die.tag],)
+                elif truncated is not None and die.children:
+                    truncated[0] += 1
             stack.extend((child, inner) for child in reversed(die.children))
 
 
@@ -593,8 +644,8 @@ def _range_list(data: bytes, offset: int, unit: CompileUnit, base: int,
 
 
 def _limited(name: str | None) -> str | None:
-    if name is None:
-        return None
+    if name is None or len(name) > MAX_NAME_BYTES:
+        return None  # more characters than the limit has bytes: too long without encoding it
     try:
         return validate_name(name)
     except ExportError:
@@ -611,12 +662,14 @@ class _Types:
     :data:`MAX_TYPE_NESTING` get no key.
     """
 
-    def __init__(self, dies: dict[int, tuple[CompileUnit, DIE]],
-                 scopes: dict[int, tuple[str, ...]] | None = None) -> None:
+    def __init__(self, dies: dict[int, tuple[CompileUnit, DIE]], scopes: dict[int, tuple[str, ...]],
+                 budget: Budget) -> None:
         self.dies = dies
-        self.scopes = scopes or {}
+        self.scopes = scopes
         self.keys: dict[int, str | None] = {}
         self.nesting: dict[int, int] = {}
+        # Every key built here (a new string, not one decoded from the input) is spent before it is built.
+        self.budget = budget
 
     def _dependencies(self, offset: int) -> list[object] | None:
         """References an anonymous derived type's key depends on (``None`` for types named directly)."""
@@ -637,6 +690,10 @@ class _Types:
         name = _string(die.get(dw.DW_AT_name))
         scope = self.scopes.get(offset, ())
         if name is not None and scope:
+            length = _joined_length(scope, name)
+            if length > MAX_NAME_BYTES:
+                return None  # longer than any valid name: never built
+            self.budget.spend(length, offset)
             name = "::".join(scope + (name,))  # declared in a namespace or class: ns::Cls
         tag = die.tag
         if tag in _AGGREGATES:
@@ -652,17 +709,31 @@ class _Types:
         target = self.target(die)
         if target is False:
             return None
+        inner = len(target) if isinstance(target, str) else 4  # "void"
         if tag in _MODIFIERS:
-            return derived_type_name(_MODIFIERS[tag], target)  # type: ignore[arg-type]
+            encoding = _MODIFIERS[tag]
+            return self._build(offset, inner + _SUFFIX_LENGTHS[encoding], derived_type_name, encoding, target)
         if tag == dw.DW_TAG_array_type:
             if target is None:
                 return None
-            return derived_type_name(TypeEncoding.ARRAY, target, count=self.count(die))  # type: ignore[arg-type]
+            count = self.count(die)
+            return self._build(offset, inner + 2 + (0 if count is None else len(str(count))), derived_type_name,
+                               TypeEncoding.ARRAY, target, count=count)
         params = self.params(die)
-        if params is None:
+        if params is None or len(params) > MAX_PARAMETERS:
             return None
-        return derived_type_name(TypeEncoding.FUNCTION, target, params=params,  # type: ignore[arg-type]
-                                 variadic=self.variadic(die))
+        variadic = self.variadic(die)
+        arguments = len(params) + (1 if variadic else 0)
+        length = inner + 2 + sum(len(item) for item in params) + (3 if variadic else 0) + 2 * max(arguments - 1, 0)
+        return self._build(offset, length, derived_type_name, TypeEncoding.FUNCTION, target, params=params,
+                           variadic=variadic)
+
+    def _build(self, offset: int, length: int, build, *args, **kwargs) -> str | None:
+        """``build(*args, **kwargs)``, a name of ``length`` characters, if it can be valid and is in the budget."""
+        if length > MAX_NAME_BYTES:
+            return None  # longer than any valid name: never built
+        self.budget.spend(length, offset)
+        return build(*args, **kwargs)
 
     def key(self, offset: object) -> str | None:
         """The type key of the DIE at ``offset`` (memoised; ``None`` if it cannot be named)."""
@@ -863,24 +934,34 @@ def summarize_units(units: Sequence[CompileUnit], *, ranges: object = None) -> D
 def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummary:
     dies: dict[int, tuple[CompileUnit, DIE]] = {}
     scopes: dict[int, tuple[str, ...]] = {}
-    for unit, die, scope in _walk(units):
+    truncated = [0]
+    for unit, die, scope in _walk(units, truncated):
         if die.offset not in dies:
             dies[die.offset] = (unit, die)
             if scope:  # lookups default to the empty scope: no entry for the (common) top-level DIEs
                 scopes[die.offset] = scope
-    resolver = _Types(dies, scopes)
+    key_budget = Budget(KEY_FACTOR * sum(unit.length for unit in units) + KEY_SLACK, "type names")
+    resolver = _Types(dies, scopes, key_budget)
 
     types: dict[str, TypeInfo] = {}
+    skipped_types = 0
     for offset, (unit, die) in dies.items():
         if die.tag not in _TYPE_TAGS:
             continue
         key = resolver.key(offset)
-        if key is None or key in types:
+        if key is None:
+            skipped_types += 1
+            continue
+        if key in types:
             continue
         info = resolver.info(offset, unit, die, key)
         if info is not None:
             types[key] = info
+        else:
+            skipped_types += 1
+    kept = len(types)
     types = _prune(types)
+    skipped_types += kept - len(types)
 
     def known_type(die: DIE) -> str | None:
         key = resolver.key(die.get(dw.DW_AT_type))
@@ -908,6 +989,7 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
     # handed out in total stay linear in the size of .debug_ranges.
     range_budget = Budget(RANGE_FACTOR * (len(range_data) // 2) + BUDGET_SLACK, "range list entries")
     range_cache: dict[tuple[int, int, int, bool], tuple[tuple[int, int], ...]] = {}
+    skipped_entries = skipped_ranges = 0
     for unit, die, scope in _walk(units):
         if die.tag == dw.DW_TAG_compile_unit:
             cu_bases[unit.offset] = _integer(die.get(dw.DW_AT_low_pc)) or 0
@@ -922,6 +1004,8 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
 
         name = _string(first(dw.DW_AT_name))
         if name is None:
+            if any(item.has(dw.DW_AT_name) for item in sources):
+                skipped_entries += 1  # a name this reader cannot resolve (strx, or strp without .debug_str)
             continue
         if len(sources) > 1:
             scope = scopes.get(sources[-1].offset, ())  # top-level DIEs have no entry
@@ -934,7 +1018,9 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
                 low = None
             pieces: tuple[tuple[int, int], ...] = ()
             offset = die.get(dw.DW_AT_ranges)
-            if _integer(offset) is not None and die.form(dw.DW_AT_ranges) != dw.DW_FORM_rnglistx:
+            if _integer(offset) is not None and (unit.version >= 5 or die.form(dw.DW_AT_ranges) == dw.DW_FORM_rnglistx):
+                skipped_ranges += 1  # a .debug_rnglists list (DWARF 5) or index: not decoded here
+            elif _integer(offset) is not None:
                 cu_base = cu_bases.get(unit.offset, 0)
                 range_key = (offset, cu_base, unit.address_size, unit.little_endian)
                 cached = range_cache.get(range_key)  # type: ignore[arg-type]
@@ -948,6 +1034,8 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
             if low is None:
                 low = entry if die.form(dw.DW_AT_entry_pc) == dw.DW_FORM_addr else (pieces[0][0] if pieces else None)
             if low is None:
+                if any(die.has(item) for item in (dw.DW_AT_low_pc, dw.DW_AT_entry_pc, dw.DW_AT_ranges)):
+                    skipped_entries += 1  # an address this reader cannot resolve (addrx, or a DWARF 5 range list)
                 continue
             size = 0
             high = die.get(dw.DW_AT_high_pc)
@@ -974,10 +1062,14 @@ def _summarize(units: tuple[CompileUnit, ...], range_data: bytes) -> DwarfSummar
                                            pieces))
         else:  # DW_TAG_variable
             location = die.get(dw.DW_AT_location)
+            if isinstance(location, bytes) and location[:1] in _ADDRESS_INDEX_OPS:
+                skipped_entries += 1  # a static address through .debug_addr, which this reader does not resolve
+                continue
             if not isinstance(location, bytes) or len(location) != 1 + unit.address_size:
                 continue
             if location[0] != dw.DW_OP_addr:
                 continue
             address = int.from_bytes(location[1:], "little" if unit.little_endian else "big")
             variables.append(DwarfVariable(name, address, known_type(typed), linkage, scope, external))
-    return DwarfSummary(tuple(functions), tuple(variables), tuple(types[name] for name in sorted(types)))
+    return DwarfSummary(tuple(functions), tuple(variables), tuple(types[name] for name in sorted(types)),
+                        skipped_types, skipped_entries, skipped_ranges, truncated[0])

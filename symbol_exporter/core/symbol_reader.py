@@ -7,13 +7,17 @@ from collections import deque
 from dataclasses import dataclass
 
 from . import elf_format as ef
-from .byte_reader import as_bytes
+from .byte_reader import Budget, as_bytes
 from .dwarf_reader import CompileUnit, DwarfFunction, DwarfVariable, _parse_debug_info, _summarize
-from .elf_reader import ElfImage, _read_elf, read_build_id, symbols_from_elf
+from .elf_reader import ElfImage, _read_elf, _symbols_from_elf, read_build_id, symbols_from_elf  # noqa: F401
 from .errors import ExportError, guard_parser
 from .models import Symbol, SymbolKind, TypeInfo, normalize_symbols
 
 __all__ = ["SymbolFile", "read_symbol_file"]
+
+#: Qualified names built to match symbols may total this many characters per byte of the file (plus slack).
+QUALIFIED_NAME_FACTOR = 16
+QUALIFIED_NAME_SLACK = 1 << 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +29,14 @@ class SymbolFile:
     of split functions come from the DWARF information when present.
     Function symbols without a DWARF entry of their own in a file that has
     DWARF are aliases or chunk labels and come back with ``symtab_only``.
+
+    What the reader had to leave out is counted (callers report "at least N"):
+    ``skipped_symbols`` - ``.symtab`` symbols below ``base`` or with names that
+    are not valid :class:`Symbol` names; ``incomplete_symbols`` - symbols whose
+    DWARF prototype, scope, ranges or names did not validate (only the type is
+    kept); ``dwarf_compressed`` - the DWARF sections are ``SHF_COMPRESSED`` and
+    were not read; ``skipped_types``, ``skipped_entries``, ``skipped_ranges``
+    and ``truncated_scopes`` as in :class:`~.dwarf_reader.DwarfSummary`.
     """
 
     image: ElfImage
@@ -32,6 +44,13 @@ class SymbolFile:
     types: tuple[TypeInfo, ...]
     units: tuple[CompileUnit, ...]
     build_id: bytes | None = None
+    skipped_symbols: int = 0
+    incomplete_symbols: int = 0
+    dwarf_compressed: bool = False
+    skipped_types: int = 0
+    skipped_entries: int = 0
+    skipped_ranges: int = 0
+    truncated_scopes: int = 0
 
     @property
     def has_dwarf(self) -> bool:
@@ -75,7 +94,7 @@ class _Candidates:
 
     __slots__ = ("entries", "free", "_index")
 
-    def __init__(self, entries: list) -> None:
+    def __init__(self, entries: list, budget: Budget | None = None) -> None:
         self.entries = entries
         self.free = len(entries)
         self._index: dict[str, dict[str, deque]] = {key: {} for key in _NAME_KEYS}
@@ -83,6 +102,8 @@ class _Candidates:
             for key in _NAME_KEYS:
                 value = getattr(entry, key)
                 if value is not None:
+                    if key == "qualified_name" and entry.scope and budget is not None:
+                        budget.spend(len(value))  # a new string per entry, not one decoded from the input
                     self._index[key].setdefault(value, deque()).append(entry)
 
     def pick(self, name: str, used: set[int]):
@@ -106,7 +127,8 @@ class _Candidates:
         return next(entry for entry in self.entries if id(entry) not in used)
 
 
-def _merge_function(symbol: Symbol, entry: DwarfFunction, base: int) -> Symbol:
+def _merge_function(symbol: Symbol, entry: DwarfFunction, base: int, failures: list[int] | None = None) -> Symbol:
+    """``symbol`` with ``entry``'s details (only its type when they do not validate, counted in ``failures[0]``)."""
     ranges = tuple((start - base, end - base) for start, end in sorted(entry.ranges)) if len(entry.ranges) > 1 else ()
     try:
         return dataclasses.replace(
@@ -114,15 +136,20 @@ def _merge_function(symbol: Symbol, entry: DwarfFunction, base: int) -> Symbol:
             noreturn=entry.noreturn, ranges=ranges, scope=entry.scope,
             debug_name=entry.name if entry.name != symbol.name else None, linkage_name=entry.linkage_name)
     except ExportError:
+        if failures is not None:
+            failures[0] += 1
         return dataclasses.replace(symbol, type_name=entry.type_name)
 
 
-def _merge_variable(symbol: Symbol, entry: DwarfVariable) -> Symbol:
+def _merge_variable(symbol: Symbol, entry: DwarfVariable, failures: list[int] | None = None) -> Symbol:
+    """``symbol`` with ``entry``'s details (only its type when they do not validate, counted in ``failures[0]``)."""
     try:
         return dataclasses.replace(symbol, type_name=entry.type_name, scope=entry.scope,
                                    debug_name=entry.name if entry.name != symbol.name else None,
                                    linkage_name=entry.linkage_name)
     except ExportError:
+        if failures is not None:
+            failures[0] += 1
         return dataclasses.replace(symbol, type_name=entry.type_name)
 
 
@@ -132,10 +159,12 @@ def _read_symbol_file(buf: bytes, base: int) -> SymbolFile:
     build_id = read_build_id(image)
     info = _section_data(image, ".debug_info")
     abbrev = _section_data(image, ".debug_abbrev")
-    if info is None or abbrev is None or _compressed_debug_sections(image):
+    compressed = _compressed_debug_sections(image)
+    if info is None or abbrev is None or compressed:
         # No DWARF, or SHF_COMPRESSED DWARF (objcopy --compress-debug-sections): keep the .symtab
-        return SymbolFile(image, symbols_from_elf(image, base), (), (), build_id)
-    symbols = symbols_from_elf(image, base, labels=True)
+        symbols, skipped = _symbols_from_elf(image, base, False)
+        return SymbolFile(image, symbols, (), (), build_id, skipped_symbols=skipped, dwarf_compressed=compressed)
+    symbols, skipped = _symbols_from_elf(image, base, True)
     units = _parse_debug_info(info, abbrev, image.little_endian, _section_data(image, ".debug_str"))
     summary = _summarize(units, _section_data(image, ".debug_ranges") or b"")
     functions: dict[int, list[DwarfFunction]] = {}
@@ -149,6 +178,8 @@ def _read_symbol_file(buf: bytes, base: int) -> SymbolFile:
     used: set[int] = set()
     unmatched: list[int] = []
     indexed: dict[tuple[bool, int], _Candidates | None] = {}
+    failures = [0]
+    budget = Budget(QUALIFIED_NAME_FACTOR * len(buf) + QUALIFIED_NAME_SLACK, "qualified names")
 
     def candidates_of(symbol: Symbol) -> _Candidates | None:
         """The DWARF entries at the symbol's address (indexed once per table and address)."""
@@ -156,7 +187,7 @@ def _read_symbol_file(buf: bytes, base: int) -> SymbolFile:
         key = (is_function, base + symbol.addr)
         if key not in indexed:
             entries = (functions if is_function else variables).get(key[1])
-            indexed[key] = _Candidates(entries) if entries else None
+            indexed[key] = _Candidates(entries, budget) if entries else None
         return indexed[key]
 
     for position, symbol in enumerate(symbols):
@@ -168,17 +199,18 @@ def _read_symbol_file(buf: bytes, base: int) -> SymbolFile:
             unmatched.append(position)
             continue
         candidates.take(entry, used)  # type: ignore[union-attr]
-        merged[position] = (_merge_function(symbol, entry, base) if symbol.kind is SymbolKind.FUNC
-                            else _merge_variable(symbol, entry))
+        merged[position] = (_merge_function(symbol, entry, base, failures) if symbol.kind is SymbolKind.FUNC
+                            else _merge_variable(symbol, entry, failures))
     for position in unmatched:
         symbol = symbols[position]
         candidates = candidates_of(symbol)
         entry = candidates.only_free(used) if candidates is not None else None
         if entry is not None:  # the DWARF entry names it differently (for example a demangled symbol name)
             candidates.take(entry, used)  # type: ignore[union-attr]
-            merged[position] = (_merge_function(symbol, entry, base) if symbol.kind is SymbolKind.FUNC
-                                else _merge_variable(symbol, entry))
+            merged[position] = (_merge_function(symbol, entry, base, failures) if symbol.kind is SymbolKind.FUNC
+                                else _merge_variable(symbol, entry, failures))
         elif symbol.kind is SymbolKind.FUNC:
             merged[position] = dataclasses.replace(symbol, symtab_only=True)
     return SymbolFile(image, normalize_symbols(item for item in merged if item is not None), summary.types, units,
-                      build_id)
+                      build_id, skipped, failures[0], False, summary.skipped_types, summary.skipped_entries,
+                      summary.skipped_ranges, summary.truncated_scopes)

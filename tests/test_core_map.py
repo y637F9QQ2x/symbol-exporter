@@ -330,3 +330,12 @@ def test_line_cap_is_checked_before_the_line_list_is_built(monkeypatch):
     finally:
         tracemalloc.stop()
     assert peak < 4 << 20  # split() first would hold a 2M-entry list (16 MiB) before rejecting
+
+
+def test_symbols_from_map_counts_what_it_skips():
+    parsed = parse_linker_map(MSVC_SAMPLE)
+    symbols, skipped = symbols_from_map(parsed, 0x140002000, with_skipped=True)
+    assert symbols == symbols_from_map(parsed, 0x140002000) and skipped == 4  # the four publics below the base
+    assert symbols_from_map(parsed, with_skipped=True) == (symbols_from_map(parsed), 0)  # <absolute> is no address
+    long_name = LinkerMap(None, 0, (), (MapPublic(1, 0, "x" * 20000, 0x10, True, "", False),), None)
+    assert symbols_from_map(long_name, with_skipped=True) == ((), 1)

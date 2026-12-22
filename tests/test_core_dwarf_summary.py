@@ -8,7 +8,7 @@ import pytest
 
 from symbol_exporter.core import dwarf_reader
 from symbol_exporter.core.byte_reader import encode_sleb128, encode_uleb128
-from symbol_exporter.core.dwarf_reader import parse_debug_info, summarize_units
+from symbol_exporter.core.dwarf_reader import DwarfFunction, parse_debug_info, summarize_units
 from symbol_exporter.core.dwarf_writer import write_dwarf
 from symbol_exporter.core.errors import ParseError
 from symbol_exporter.core.models import (
@@ -35,6 +35,7 @@ LOCATION, LINKAGE, EXTERNAL, UPPER_BOUND, COUNT, CONST_VALUE, MEMBER_LOCATION, B
 DATA_BIT_OFFSET, PROTOTYPED = 0x6B, 0x27
 ADDR, DATA1, DATA4, STRING, SDATA, UDATA, REF4, SEC_OFFSET, EXPRLOC, FLAG_PRESENT, RNGLISTX = (
     0x01, 0x0B, 0x06, 0x08, 0x0D, 0x0F, 0x13, 0x17, 0x18, 0x19, 0x23)
+STRP, STRX1, ADDRX1 = 0x0E, 0x25, 0x29
 HEADER = 11
 
 
@@ -73,8 +74,10 @@ class Unit:
                 self.body += struct.pack("<Q", value)
             elif form in (DATA4, SEC_OFFSET):
                 self.body += struct.pack("<I", value)
-            elif form == DATA1:
+            elif form in (DATA1, STRX1, ADDRX1):
                 self.body += bytes([value])
+            elif form == STRP:
+                self.body += struct.pack("<I", value)
             elif form == UDATA:
                 self.body += encode_uleb128(value)
             elif form == SDATA:
@@ -87,11 +90,16 @@ class Unit:
     def end(self) -> None:
         self.body.append(0)
 
-    def units(self, address_size: int = 8):
+    def units(self, address_size: int = 8, version: int = 4, debug_str: bytes | None = None):
+        shift = 1 if version >= 5 else 0  # the DWARF 5 header has one more byte (unit_type)
         for position, label in self.patches:
-            self.body[position:position + 4] = struct.pack("<I", self.labels[label])
-        info = struct.pack("<IHIB", 7 + len(self.body), 4, 0, address_size) + bytes(self.body)
-        return parse_debug_info(info, bytes(self.abbrev) + b"\x00")
+            self.body[position:position + 4] = struct.pack("<I", self.labels[label] + shift)
+        if version >= 5:
+            info = struct.pack("<IHBBI", 8 + len(self.body), version, 1, address_size, 0) + bytes(self.body)
+        else:
+            info = struct.pack("<IHIB", 7 + len(self.body), version, 0, address_size) + bytes(self.body)
+        self.info = info
+        return parse_debug_info(info, bytes(self.abbrev) + b"\x00", debug_str=debug_str)
 
 
 def base(unit: Unit, label: str, name: str, size: int = 4, encoding: int = 5) -> None:
@@ -364,3 +372,210 @@ def test_a_definition_takes_the_empty_scope_of_a_top_level_declaration():
     assert [(f.name, f.scope, f.qualified_name) for f in functions] == [("f", (), "f"), ("g", ("N",), "N::g")]
     (v,) = summary.variables
     assert (v.name, v.scope, v.qualified_name) == ("v", (), "v")
+
+
+# -- bounded name building, DWARF 5 forms and drop counts ------------------------------------------------
+
+
+def _nested_namespaces(unit: Unit, depth: int, attrs) -> None:
+    for _ in range(depth):
+        unit.die(NAMESPACE, attrs, children=True)
+
+
+def test_qualified_names_longer_than_the_limit_are_never_built():
+    """64 nested namespaces sharing one 60000-byte strp name: every name inside is far over the limit."""
+    long_name = "n" * 60000
+    debug_str = b"\x00" + long_name.encode() + b"\x00"
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    _nested_namespaces(unit, 64, [(NAME, STRP, 1)])
+    for _ in range(400):  # 7 bytes each; used to build a 4 MB name apiece
+        unit.die(BASE, [(NAME, STRING, "t"), (ENCODING, DATA1, 5), (BYTE_SIZE, DATA1, 4)])
+    unit.die(SUBPROGRAM, [(NAME, STRING, "f"), (LOW_PC, ADDR, 0x10)])
+    for _ in range(65):
+        unit.end()
+    built = []
+    real_join = dwarf_reader._qualified
+
+    def spy(scope, name):
+        result = real_join(scope, name)
+        built.append(result)
+        return result
+
+    summary = summarize_units(unit.units(debug_str=debug_str))
+    assert summary.types == () and summary.skipped_types == 400  # dropped, and counted
+    (function,) = summary.functions
+    assert len(function.scope) == 64 and function.scope[0] == long_name
+    dwarf_reader._qualified = spy
+    try:
+        assert function.qualified_name is None  # no symbol can have a name this long
+    finally:
+        dwarf_reader._qualified = real_join
+    assert built == [None]
+    assert DwarfFunction("g", 0, 0, None).qualified_name == "g"  # unscoped: the name itself
+
+
+def test_type_names_built_from_scopes_are_budgeted(monkeypatch):
+    """Scoped names under the length limit still cost a new string per entry: they are spent from a budget."""
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    _nested_namespaces(unit, 64, [(NAME, STRING, "s" * 200)])  # 12.8 KB scope, below the 16 KiB limit
+    for _ in range(20):
+        unit.die(BASE, [(NAME, STRING, "t"), (ENCODING, DATA1, 5), (BYTE_SIZE, DATA1, 4)])
+    for _ in range(65):
+        unit.end()
+    units = unit.units()
+    (info,) = summarize_units(units).types  # within the budget: one key, the duplicates are dropped
+    assert info.name.endswith("::t") and len(info.name) == 64 * 202 + 1
+    monkeypatch.setattr(dwarf_reader, "KEY_SLACK", 0)
+    monkeypatch.setattr(dwarf_reader, "KEY_FACTOR", 1)
+    with pytest.raises(ParseError, match="type names exceed the safety budget"):
+        summarize_units(units)
+    monkeypatch.undo()
+    many = Unit()  # 7 bytes per entry, each of which used to cost a new 12.9 KB name: refused by default
+    many.die(CU, [], children=True)
+    _nested_namespaces(many, 64, [(NAME, STRING, "s" * 200)])
+    for _ in range(400):
+        many.die(BASE, [(NAME, STRING, "t"), (ENCODING, DATA1, 5), (BYTE_SIZE, DATA1, 4)])
+    for _ in range(65):
+        many.end()
+    with pytest.raises(ParseError, match="type names exceed the safety budget"):
+        summarize_units(many.units())
+
+
+def test_derived_type_names_are_budgeted():
+    """5-byte pointer entries to a 16383-byte name used to keep a new 16 KiB string each (about 3000x)."""
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    base(unit, "long", "L" * 16383)
+    for _ in range(2000):
+        unit.die(POINTER, [(TYPE, REF4, "long")])
+    unit.end()
+    with pytest.raises(ParseError, match="type names exceed the safety budget"):
+        summarize_units(unit.units())
+    few = Unit()
+    few.die(CU, [], children=True)
+    base(few, "long", "L" * 16383)
+    few.die(POINTER, [(TYPE, REF4, "long")])
+    few.die(CONST, [(TYPE, REF4, "long")])
+    few.end()
+    summary = summarize_units(few.units())
+    # "L...L*" is exactly 16384 bytes (valid); "L...L const" is over the limit and dropped without being built.
+    assert sorted(info.name for info in summary.types) == ["L" * 16383, "L" * 16383 + "*"]
+    assert summary.skipped_types == 1
+
+
+def test_function_type_names_are_checked_before_they_are_built(monkeypatch):
+    built = []
+    real = dwarf_reader.derived_type_name
+
+    def spy(encoding, target, **kwargs):
+        built.append((encoding, len(kwargs.get("params", ()))))
+        return real(encoding, target, **kwargs)
+
+    monkeypatch.setattr(dwarf_reader, "derived_type_name", spy)
+    monkeypatch.setattr(dwarf_reader, "MAX_PARAMETERS", 2)
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    base(unit, "wide", "W" * 9000)
+    base(unit, "int", "int")
+    unit.die(SUBROUTINE, [], children=True, label="too_long")  # two 9000-character parameters: over the limit
+    unit.die(PARAMETER, [(TYPE, REF4, "wide")])
+    unit.die(PARAMETER, [(TYPE, REF4, "wide")])
+    unit.end()
+    unit.die(SUBROUTINE, [], children=True, label="too_many")  # three parameters: over MAX_PARAMETERS
+    for _ in range(3):
+        unit.die(PARAMETER, [(TYPE, REF4, "int")])
+    unit.end()
+    unit.die(SUBROUTINE, [], children=True, label="fine")
+    unit.die(PARAMETER, [(TYPE, REF4, "int")])
+    unit.end()
+    unit.end()
+    summary = summarize_units(unit.units())
+    assert built == [(TypeEncoding.FUNCTION, 1)]  # only the valid one is ever built
+    names = {info.name for info in summary.types}
+    assert "void(int)" in names and summary.skipped_types == 2
+
+
+def test_dwarf5_range_lists_are_skipped_and_counted_instead_of_failing():
+    """A DWARF 5 DW_AT_ranges (sec_offset) points into .debug_rnglists, not .debug_ranges."""
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    unit.die(SUBPROGRAM, [(NAME, STRING, "f"), (RANGES, SEC_OFFSET, 12)])  # no other address: dropped
+    unit.die(SUBPROGRAM, [(NAME, STRING, "g"), (LOW_PC, ADDR, 0x1000), (RANGES, SEC_OFFSET, 0)])
+    unit.die(SUBPROGRAM, [(NAME, STRING, "h"), (RANGES, RNGLISTX, 0)])
+    unit.end()
+    summary = summarize_units(unit.units(version=5), ranges=b"")
+    assert [(f.name, f.low_pc, f.ranges) for f in summary.functions] == [("g", 0x1000, ())]
+    assert summary.skipped_ranges == 3 and summary.skipped_entries == 2
+
+
+def test_dwarf5_index_forms_are_counted_when_entries_are_skipped():
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    unit.die(SUBPROGRAM, [(NAME, STRX1, 0), (LOW_PC, ADDR, 0x1000)])  # name through .debug_str_offsets
+    unit.die(SUBPROGRAM, [(NAME, STRING, "f"), (LOW_PC, ADDRX1, 0)])  # address through .debug_addr
+    unit.die(VARIABLE, [(NAME, STRING, "v"), (LOCATION, EXPRLOC, b"\xa1\x00")])  # DW_OP_addrx
+    unit.die(VARIABLE, [(NAME, STRING, "w"), (LOCATION, EXPRLOC, b"\xfb\x00")])  # DW_OP_GNU_addr_index
+    unit.die(SUBPROGRAM, [(NAME, STRING, "abstract")])  # no address at all: not a dropped entry
+    unit.die(VARIABLE, [(NAME, STRING, "local"), (LOCATION, EXPRLOC, b"\x91\x00")])  # frame-relative: not counted
+    unit.die(SUBPROGRAM, [(NAME, STRING, "kept"), (LOW_PC, ADDR, 0x2000)])
+    unit.end()
+    summary = summarize_units(unit.units(version=5))
+    assert [f.name for f in summary.functions] == ["kept"] and summary.variables == ()
+    assert summary.skipped_entries == 4 and summary.skipped_ranges == 0
+
+
+def test_strp_names_without_debug_str_are_counted():
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    unit.die(SUBPROGRAM, [(NAME, STRP, 1), (LOW_PC, ADDR, 0x1000)])
+    unit.end()
+    assert summarize_units(unit.units()).skipped_entries == 1
+    assert [f.name for f in summarize_units(unit.units(debug_str=b"\x00f\x00")).functions] == ["f"]
+
+
+def test_truncated_scopes_and_invalid_types_are_counted(monkeypatch):
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    for index in range(70):
+        unit.die(NAMESPACE, [(NAME, STRING, f"n{index}")], children=True)
+    unit.die(SUBPROGRAM, [(NAME, STRING, "deep"), (LOW_PC, ADDR, 0x10)])
+    for _ in range(70):
+        unit.end()
+    base(unit, "int", "int")
+    unit.die(STRUCT, [(NAME, STRING, "pair"), (BYTE_SIZE, DATA1, 8)], children=True)
+    unit.die(MEMBER, [(NAME, STRING, "a"), (TYPE, REF4, "int"), (MEMBER_LOCATION, DATA1, 0)])
+    unit.die(MEMBER, [(NAME, STRING, "b"), (TYPE, REF4, "int"), (MEMBER_LOCATION, DATA1, 4)])
+    unit.end()
+    unit.end()
+    summary = summarize_units(unit.units())
+    assert summary.truncated_scopes == 6 and summary.skipped_types == 0
+    from symbol_exporter.core import models
+
+    monkeypatch.setattr(models, "MAX_MEMBERS", 1)  # the structure no longer validates
+    summary = summarize_units(unit.units())
+    assert [info.name for info in summary.types] == ["int"] and summary.skipped_types == 1
+
+
+def test_anonymous_aggregate_scopes_are_named_by_their_tag():
+    UNION = 0x17
+    unit = Unit()
+    unit.die(CU, [], children=True)
+    for tag in (STRUCT, CLASS, UNION, NAMESPACE):
+        unit.die(tag, [], children=True)
+        unit.die(STRUCT, [(NAME, STRING, "Inner"), (BYTE_SIZE, DATA1, 1)])
+        unit.end()
+    unit.end()
+    names = {info.name for info in summarize_units(unit.units()).types if not info.anonymous}
+    assert names == {"struct (anonymous struct)::Inner", "struct (anonymous class)::Inner",
+                     "struct (anonymous union)::Inner", "struct (anonymous namespace)::Inner"}
+
+
+def test_written_files_report_nothing_skipped():
+    symbols = [Symbol("main", 0x1000, 0x10, SymbolKind.FUNC, "int", params=()),
+               Symbol("counter", 0x2000, 4, SymbolKind.OBJECT, "int", scope=("ns",))]
+    result = read_symbol_file(write_dwarf(symbols, [TypeInfo("int", 4, TypeEncoding.SIGNED)], "x86_64", 0x400000),
+                              0x400000)
+    assert (result.skipped_symbols, result.incomplete_symbols, result.dwarf_compressed, result.skipped_types,
+            result.skipped_entries, result.skipped_ranges, result.truncated_scopes) == (0, 0, False, 0, 0, 0, 0)

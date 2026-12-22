@@ -301,14 +301,18 @@ def _parse_linker_map(text: str) -> LinkerMap:
     return LinkerMap(module_name, preferred, tuple(sections), tuple(publics), entry)
 
 
-def symbols_from_map(linker_map: LinkerMap, base: int | None = None) -> tuple[Symbol, ...]:
+def symbols_from_map(linker_map: LinkerMap, base: int | None = None, *,
+                     with_skipped: bool = False) -> tuple[Symbol, ...] | tuple[tuple[Symbol, ...], int]:
     """Symbols for the map's publics that carry an absolute (``Rva+Base``) address.
 
     Addresses become offsets from ``base`` (default: the map's preferred load
     address, or 0).  ``<absolute>`` publics (link-time constants), publics
     below ``base`` and names that are not valid :class:`Symbol` names are
     skipped; "Static symbols" come back with local binding.
-    Sizes are 0 because the format does not record them.
+    Sizes are 0 because the format does not record them.  With
+    ``with_skipped``, the result is ``(symbols, skipped)``, where ``skipped``
+    counts the located publics left out because they lie below ``base`` or
+    have invalid names.
     """
     if not isinstance(linker_map, LinkerMap):
         raise TypeError("linker_map must be a LinkerMap")
@@ -317,13 +321,19 @@ def symbols_from_map(linker_map: LinkerMap, base: int | None = None) -> tuple[Sy
     if isinstance(base, bool) or not isinstance(base, int) or base < 0:
         raise ExportError("base must be a non-negative integer")
     result = []
+    skipped = 0
     for public in linker_map.publics:
-        if public.address is None or public.object_name == "<absolute>" or public.address < base:
+        if public.address is None or public.object_name == "<absolute>":
+            continue
+        if public.address < base:
+            skipped += 1
             continue
         kind = SymbolKind.FUNC if public.is_function else SymbolKind.OBJECT
         binding = SymbolBinding.LOCAL if public.static else SymbolBinding.GLOBAL
         try:
             result.append(Symbol(public.name, public.address - base, 0, kind, binding=binding))
         except ExportError:
+            skipped += 1
             continue
-    return normalize_symbols(result)
+    symbols = normalize_symbols(result)
+    return (symbols, skipped) if with_skipped else symbols
