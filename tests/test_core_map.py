@@ -360,3 +360,18 @@ def test_decorated_names_list_msvc_linkage_names_only_when_asked():
     parsed = {public.name: public for public in parse_linker_map(decorated).publics}
     assert parsed["?bar@Foo@@QEAAXH@Z"].address == 0x140001000 and parsed["?bar@Foo@@QEAAXH@Z"].is_function
     assert parsed["?count@Foo@@2HA"].address == 0x140003000 and not parsed["?count@Foo@@2HA"].is_function
+
+
+def test_decorated_names_keep_the_imp_prefix_of_import_slots():
+    """An ``__imp_`` slot carrying its import's (unprefixed or prefixed) linkage name is listed with the prefix."""
+    symbols = [
+        Symbol("__imp_public: void __cdecl Foo::bar(int)", 0x2000, 8, OBJECT, linkage_name="?bar@Foo@@QEAAXH@Z"),
+        Symbol("__imp_Foo::baz", 0x2008, 8, OBJECT, linkage_name="__imp_?baz@Foo@@QEAAXXZ"),
+        Symbol("__imp_qux", 0x2010, 8, OBJECT, linkage_name="_ZN3qux3quxEv"),
+        Symbol("other", 0x2018, 8, OBJECT, linkage_name="__imp_?x@@3HA"),
+    ]
+    names = [public.name for public in parse_linker_map(write_linker_map(symbols, 0x140000000,
+                                                                         decorated_names=True)).publics]
+    assert names == ["__imp_?bar@Foo@@QEAAXH@Z", "__imp_?baz@Foo@@QEAAXXZ", "__imp_qux", "other"]
+    default = [public.name for public in parse_linker_map(write_linker_map(symbols, 0x140000000)).publics]
+    assert default == ["__imp_public:_void___cdecl_Foo::bar(int)", "__imp_Foo::baz", "__imp_qux", "other"]

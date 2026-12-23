@@ -163,10 +163,19 @@ def write_linker_map(symbols: Iterable[Symbol], base: int = 0, *, module_name: s
 
 
 def _listed_name(symbol: Symbol, decorated: bool) -> str:
-    """The name a map lists: the MSVC-decorated linkage name when ``decorated`` and there is one."""
+    """The name a map lists: the MSVC-decorated linkage name when ``decorated`` and there is one.
+
+    An import address slot is named ``__imp_`` + its import but carries the import's own linkage name, so the
+    prefix is kept on the decorated name (``__imp_?bar@Foo@@QEAAXH@Z``, as ``link.exe`` lists it).
+    """
     linkage = symbol.linkage_name
-    if decorated and linkage is not None and mangling_scheme(linkage) == "msvc":
-        return linkage
+    if not decorated or linkage is None:
+        return symbol.name
+    prefix = "__imp_" if symbol.name.startswith("__imp_") else ""
+    if prefix and linkage.startswith(prefix):
+        linkage = linkage[len(prefix):]
+    if mangling_scheme(linkage) == "msvc":
+        return prefix + linkage
     return symbol.name
 
 

@@ -1697,3 +1697,24 @@ def test_linker_map_lists_decorated_msvc_names_only_when_enabled(tmp_path):
     assert (plain_dir / "app.exe.sym.elf").read_bytes() == (decorated_dir / "app.exe.sym.elf").read_bytes()
     assert "?bar@Foo@@QEAAXH@Z" in (decorated_dir / "app.exe.map").read_text(encoding="utf-8")
     assert "?bar@Foo@@QEAAXH@Z" not in (plain_dir / "app.exe.map").read_text(encoding="utf-8")
+
+
+def test_linker_map_keeps_the_imp_prefix_of_decorated_import_slots(tmp_path):
+    """An import address slot is ``__imp_`` + its import, so its decorated map name keeps the prefix."""
+    bv = _msvc_view()
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x403000, "Foo::bar",
+                                    full_name="public: void __cdecl Foo::bar(int)", raw_name="?bar@Foo@@QEAAXH@Z"))
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.ImportedDataSymbol, 0x403010, "Foo::count",
+                                    full_name="Foo::count", raw_name="?count@Foo@@2HA"))
+    options = ExportOptions(include_import_stubs=True)
+    default_path, decorated_path = tmp_path / "default.map", tmp_path / "decorated.map"
+    export_linker_map(bv, str(default_path), options)
+    export_linker_map(bv, str(decorated_path), ExportOptions(include_import_stubs=True, map_decorated_names=True))
+    default = {public.address: public.name
+               for public in parse_linker_map(default_path.read_text(encoding="utf-8")).publics}
+    decorated = {public.address: public.name
+                 for public in parse_linker_map(decorated_path.read_text(encoding="utf-8")).publics}
+    assert default[0x403000] == "__imp_Foo::bar(int)"
+    assert decorated[0x403000] == "__imp_?bar@Foo@@QEAAXH@Z"
+    assert decorated[0x403010] == "?count@Foo@@2HA"  # an imported data symbol is not renamed
+    assert decorated[0x401000] == "?bar@Foo@@QEAAXH@Z"
