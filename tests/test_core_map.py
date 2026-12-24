@@ -118,7 +118,7 @@ def test_writer_sanitises_names_that_would_break_columns():
     text = write_linker_map(symbols, 0, module_name="my module", object_name="a b.obj")
     assert "operator_new(unsigned_long)" in text and "tab_here" in text and "bell_" in text
     assert text.splitlines()[0] == " my_module" and "a_b.obj" in text
-    assert map_name("a b c") == "a_b_c"
+    assert map_name("a\u2028b\u00a0c") == "a_b_c"
 
 
 @pytest.mark.parametrize(

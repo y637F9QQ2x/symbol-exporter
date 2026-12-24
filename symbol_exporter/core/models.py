@@ -633,7 +633,7 @@ def section_layout(symbols: Sequence[Symbol]) -> tuple[SectionRange, ...]:
 
 
 #: C0 and C1 control characters, DEL and the bidirectional-text controls, which debuggers print as they are.
-_UNSAFE_NAME_CHARS = re.compile("[\x01-\x1f\x7f-\x9f؜‎‏  ‪-‮⁦-⁩]")
+_UNSAFE_NAME_CHARS = re.compile("[\x01-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 
 def sanitize_name(value: object, max_bytes: int = MAX_NAME_BYTES) -> str | None:

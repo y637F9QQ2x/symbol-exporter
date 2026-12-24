@@ -225,12 +225,12 @@ def test_sanitize_name():
     validate_name(sanitize_name("\U0001f600" * 6000))
     # Terminal control and bidirectional-text characters never reach a debugger's output.
     assert sanitize_name("a\x1b[2Jb") == "a?[2Jb"
-    assert sanitize_name("x‮y") == "x?y"
+    assert sanitize_name("x\u202ey") == "x?y"
     assert sanitize_name("t\tab") == "t?ab"
     assert sanitize_name("\x9b") == "?"
     assert sanitize_name("evil\x1b]52;c;AAAA\x07") == "evil?]52;c;AAAA?"
-    assert sanitize_name("r⁦l⁩\x7f؜‎ ") == "r?l?????"
-    assert sanitize_name("café 入口") == "café 入口"  # printable text is kept
+    assert sanitize_name("r\u2066l\u2069\x7f\u061c\u200e\u2028") == "r?l?????"
+    assert sanitize_name("café \u5165\u53e3") == "café \u5165\u53e3"  # printable text is kept
     assert validate_name("a\x1b[2Jb") == "a\x1b[2Jb"  # direct callers of the writers keep full control
 
 
