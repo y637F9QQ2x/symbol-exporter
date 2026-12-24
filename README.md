@@ -20,7 +20,7 @@ credited under [Prior art](#prior-art).
 ## Installation
 
 - **Extension Manager:** `Plugins > Manage Extensions`, search for
-  `Symbol Exporter` and install it (once it is listed there).
+  `Symbol Exporter` and install it.
 - **Manually:** clone this repository into the Binary Ninja user plugin
   folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
 
@@ -63,9 +63,9 @@ list.  When analysis is still running, the command first asks whether to wait
 for it to finish (so that functions found later are not missing), export what
 is known now, or cancel.  While the task waits for analysis it checks four
 times a second whether it was cancelled, so cancelling it stops the wait (the
-analysis itself keeps running) and writes nothing.  The result is shown in a report (files, counts,
-skipped entries, how to load the files); failures and empty results are shown
-in a message box and written to the log.
+analysis itself keeps running) and writes nothing.  The result is shown in a
+report (files, counts, skipped entries, how to load the files); failures and
+empty results are shown in a message box and written to the log.
 
 | Command | Prompts | Output |
 | --- | --- | --- |
@@ -87,56 +87,71 @@ replaces either all four files or none of them.
 
 ## What is exported
 
-* **Functions** from `bv.functions`: the name, the size of the contiguous run
-  of address ranges at the entry point, the prototype (parameter names and
-  types, `...`, the return type, *no return*) and, for functions split into
-  several chunks, every range.  Detached chunks also get a local
-  `<name>.cold.<n>` symbol.
-* **Function aliases**: other function symbols at the same address (symbol
-  table only), and function symbols Binary Ninja did not analyse into
-  functions (size 0).
-* **Import stubs and slots** inside the module (optional, on by default): PLT
-  entries and import thunks as `name@plt` functions, import address table and
-  GOT slots as `__imp_name` objects.  External symbols, which live in other
-  modules, are never exported.
-* **Data symbols** (`DataSymbol`) with the size and type of the data variable
-  at that address.  Data whose type cannot be represented is described as
+* Functions from `bv.functions`, each with its name, the size of the
+  contiguous run of address ranges at the entry point, its prototype
+  (parameter names and types, `...`, the return type, *no return*) and, for a
+  function split into several chunks, every range.  Detached chunks also get
+  a local `<name>.cold.<n>` symbol.
+* Other function symbols at the same address as a function, as aliases
+  (symbol table only), and function symbols that Binary Ninja did not analyse
+  into functions (size 0).
+* PLT entries and import thunks inside the module as `name@plt` functions,
+  and import address table and GOT slots as `__imp_name` objects (optional,
+  on by default).  External symbols, which live in other modules, are never
+  exported.
+* Data symbols (`DataSymbol`) with the size and type of the data variable at
+  that address.  Data whose type cannot be represented is described as
   `unsigned char[size]`.
-* **Local labels** (optional, off by default) as `STT_NOTYPE` symbols.
-* **Bindings**: Binary Ninja's local, global and weak bindings become
-  `STB_LOCAL`, `STB_GLOBAL` and `STB_WEAK`.
-* **Names**: raw Itanium (`_Z...`) and Rust mangled names by default, which GDB
-  and LLDB demangle themselves; MSVC-mangled names (`?foo@@...`), which GDB
-  cannot demangle, are always exported demangled; optionally every name is
-  exported demangled.  DWARF always records the unqualified name, the
-  enclosing namespaces and the mangled linkage name.  Names are made valid
-  (NUL removed, invalid Unicode replaced, at most 16384 UTF-8 bytes), and
-  control characters and bidirectional-text controls become `?`, so a name
-  from the binary cannot send terminal escape sequences through a debugger's
-  output.
-* **Types** (DWARF): integers, `char` variants, booleans, floats, wide
-  characters, pointers, `const`/`volatile`, typedefs, structures, unions and
-  classes (members, bit-fields, base classes), enumerations (enumerators and
-  underlying type), arrays and function types, including recursive types such
-  as `struct node { struct node *next; }`.  A reference to a structure that is
-  not defined becomes a declaration.  C++ references are exported as pointers;
-  a pointer whose width differs from the address size gets its own name
-  (`void* __ptr32` in a 64-bit view).
-* **ARM**: Thumb functions get bit 0 set in their ELF symbol value, as the ARM
-  ELF ABI specifies, and `$a`/`$t` mapping symbols mark ARM and Thumb code
-  (also where an instruction-set switch happens inside a function); `$d` marks
-  data inside code sections (literal pools).  AArch64 gets `$x`/`$d`.
-  Functions at odd addresses on ARM targets cannot be represented and are
-  skipped.
+* Local labels as `STT_NOTYPE` symbols (optional, off by default).
 
-**Generated names.** With *Export Generated Names* off, names that Binary
-Ninja made up are left out: the default names of functions without a symbol
-(`sub_401000`), automatic symbols with a default name, and the data symbols
-Binary Ninja's loaders create for the file's own headers (`__elf_header`,
+Binary Ninja's local, global and weak bindings become `STB_LOCAL`,
+`STB_GLOBAL` and `STB_WEAK`.
+
+### Names
+
+Itanium (`_Z...`) and Rust names are exported in their raw mangled form by
+default, because GDB and LLDB demangle them themselves.  MSVC-mangled names
+(`?foo@@...`) are always exported demangled, since GDB cannot demangle them,
+and with *Prefer Raw (Mangled) Names* off every name is exported demangled.
+DWARF always records the unqualified name, the enclosing namespaces and the
+mangled linkage name.
+
+Names are made valid (NUL removed, invalid Unicode replaced, at most 16384
+UTF-8 bytes), and control characters and bidirectional-text controls become
+`?`, so a name from the binary cannot send terminal escape sequences through
+a debugger's output.
+
+### Types
+
+The DWARF describes integers, `char` variants, booleans, floats, wide
+characters, pointers, `const`/`volatile`, typedefs, structures, unions and
+classes (members, bit-fields, base classes), enumerations (enumerators and
+underlying type), arrays and function types, including recursive types such
+as `struct node { struct node *next; }`.  A reference to a structure that is
+not defined becomes a declaration.  C++ references are exported as pointers;
+a pointer whose width differs from the address size gets its own name
+(`void* __ptr32` in a 64-bit view).
+
+### ARM and AArch64
+
+Thumb functions get bit 0 set in their ELF symbol value, as the ARM ELF ABI
+specifies, and `$a`/`$t` mapping symbols mark ARM and Thumb code (also where
+an instruction-set switch happens inside a function); `$d` marks data inside
+code sections (literal pools).  AArch64 gets `$x`/`$d`.  Functions at odd
+addresses on ARM targets cannot be represented and are skipped.
+
+### Generated names
+
+With *Export Generated Names* off, names that Binary Ninja made up are left
+out: the default names of functions without a symbol (`sub_401000`),
+automatic symbols with a default name, and the data symbols Binary Ninja's
+loaders create for the file's own headers (`__elf_header`,
 `__elf_program_headers`, `__dos_header`, `__pe64_optional_header`,
-`__section_headers`, `__macho_header`, ...).  Names from the binary's own symbol
-tables and names you set are always exported, even a name you set to
+`__section_headers`, `__macho_header`, ...).  Names from the binary's own
+symbol tables and names you set are always exported, even a name you set to
 `sub_1234`.
+
+### Skipped and shortened entries
 
 Entries that cannot be represented (no usable name, below the lowest mapped
 address, an address range past the end of the address space, an odd ARM
@@ -202,8 +217,8 @@ when the information would not fit.
   (not for local symbols), `DW_AT_prototyped`, `DW_AT_noreturn`,
   `DW_AT_low_pc`/`DW_AT_high_pc`, or `DW_AT_ranges` and `DW_AT_entry_pc` for
   split functions (the entry chunk listed first: GDB takes the start of the
-  first range as the entry of a non-contiguous function), the return type, and `DW_TAG_formal_parameter`/
-  `DW_TAG_unspecified_parameters` children.
+  first range as the entry of a non-contiguous function), the return type,
+  and `DW_TAG_formal_parameter`/`DW_TAG_unspecified_parameters` children.
 * `DW_TAG_variable` with a `DW_OP_addr` location for every typed data object.
 * Scopes as compilers emit them: `DW_TAG_namespace` entries built from the
   qualified symbol and type names, with types declared inside them under
@@ -214,19 +229,16 @@ when the information would not fit.
   members (`DW_TAG_member`) are declared in it with `DW_AT_declaration`, and
   defined at the unit level with `DW_AT_specification` (address, ranges,
   location); a first parameter `this` that points to the class is marked
-  `DW_AT_artificial`, so debuggers treat the method as non-static.  So
-  `image lookup -t ns::Cls`, `expr sizeof(ns::Cls)`, `b ns::Cls::method` and
-  `target variable ns::Cls::count` work in LLDB.  A scope below a class that
-  is not a known type becomes an incomplete structure declaration (only
-  classes can be nested in classes); a scope without a known type at all is
-  a namespace, since nothing tells a class scope from a namespace then.
+  `DW_AT_artificial`, so debuggers treat the method as non-static.  With
+  these entries, LLDB 22 resolves `image lookup -t ns::Cls`,
+  `expr sizeof(ns::Cls)`, `b ns::Cls::method` and
+  `target variable ns::Cls::count` (see "Manual checks" under Development).
+  A scope below a class that is not a known type becomes an incomplete
+  structure declaration (only classes can be nested in classes); a scope
+  without a known type at all is a namespace, since nothing tells a class
+  scope from a namespace then.
 * Types as listed above; anonymous pointer, `const`, array and function types
   carry no name, as compilers emit them.
-
-There is no line-number or local-variable information, and parameters have no
-location (Binary Ninja knows where a parameter is at the entry point only; a
-location for the whole function would show wrong values once the register is
-reused).
 
 ### Linker map
 
@@ -363,54 +375,36 @@ The settings are under `Settings > Symbol Exporter`.  Earlier releases named
 them `symbolExporter.<name>`; each setting lists its earlier key as an alias
 (Binary Ninja's `aliases` setting property for deprecated keys), so values
 saved under the earlier names are carried over to the new keys on upgrade.
-With the settings core of Binary Ninja 6.0, a user setting saved under an
-earlier key was checked to be read, and saved again, under the new key.
+Tested with the settings core of Binary Ninja 6.0: a user setting saved under
+an earlier key is read, and saved again, under the new key.
 
 ## Limitations
 
-* The outputs are validated by this repository's own ELF, DWARF, map and
-  script readers.  The test suite does not run GDB, LLDB, readelf or any other
-  external tool.  LLDB 22 (the build that ships with Binary Ninja) was used by
-  hand to confirm that it matches a symbol file to an ELF module by its
-  build-id with `target symbols add`; that for a PE module (a symbol file
-  built from `notepad.exe`'s sections and CodeView UUID) `target symbols add`
-  uses only the DWARF, while the separate-module script with `--slide`
-  resolves every symbol, including header symbols, untyped data, stubs and
-  aliases, with and without DWARF; that it reads the types, prototypes,
-  namespaces, bit-fields and split-function ranges (an address in a detached
-  chunk resolves to its function, relative to the entry); that it finds
-  namespaced types and class members by their qualified names (`image lookup
-  -t ns::Cls`, `expr sizeof(ns::Cls)`, `b ns::Cls::method`, `target variable
-  ns::Cls::count`); and that it parses the files for x86, ARM/Thumb in both
-  byte orders, AArch64, MIPS, PowerPC 64 and RISC-V.  GDB was not available
-  for such a check; the GDB scripts are checked by this repository's own
-  script checker only.
-* There is no line-number or local-variable information and parameters have no
-  locations.
+* The test suite does not run GDB, LLDB, readelf or any other external tool;
+  it parses the outputs with this repository's own ELF, DWARF, map and script
+  readers.  Of the debuggers, only LLDB 22 was run against the files by hand.
+  GDB was not available for such a check; the GDB scripts are checked by this
+  repository's own script checker only.
+* There is no line-number or local-variable information, and parameters have
+  no location (Binary Ninja knows where a parameter is at the entry point
+  only; a location for the whole function would show wrong values once the
+  register is reused).
 * A class scope is only recognised when Binary Ninja has a structure, union
   or class type with that qualified name; otherwise it is emitted as a
   namespace.  C++ references are exported as pointers, and member access
   (public/private) is not recorded.
-* LLDB uses only the DWARF of a symbol file attached to a PE module with
-  `target symbols add`, so the scripts load the file as a separate module for
-  PE modules (see "GDB and LLDB scripts").
-* The linker map does not record sizes or types.
-* Generated scripts use absolute paths to the ELF symbol file.
 
 ## Prior art
 
-Symbol Exporter is a modest, independent helper for one narrow workflow.  The
-idea of handing a disassembler's names and types to a debugger was worked out
-and shared by others well before it, and their work is gratefully
-acknowledged:
+The projects below worked out and shared the idea of handing a disassembler's
+names and types to a debugger well before Symbol Exporter:
 
 * [DWARF Export](https://github.com/Vector35/binaryninja-api/tree/dev/plugins/dwarf/dwarf_export)
   by Vector 35 ships with Binary Ninja (its *Export as DWARF* command) and
   writes Binary Ninja's types, functions and data variables as DWARF in an
   ELF file.  Its source is part of
   [binaryninja-api](https://github.com/Vector35/binaryninja-api) (MIT); the
-  plugin's own crate declares Apache-2.0.  It is the natural choice whenever
-  its output covers what you need.
+  plugin's own crate declares Apache-2.0.
 * [syms2elf](https://github.com/danigargu/syms2elf) by Daniel García and
   Jesús Olmos (GPL-3.0) writes the functions IDA Pro or radare2 identified
   into an ELF symbol table; writing recovered names as ELF symbols for other
@@ -429,17 +423,16 @@ acknowledged:
 * IDA Pro's [Create MAP file](https://docs.hex-rays.com/ida-actions/producemap)
   (Hex-Rays, commercial) writes a program's segments and names as a map file.
 
-Symbol Exporter covers just a part of what these tools offer: it writes a
-standalone ELF symbol file with DWARF 4, an MSVC-style linker map and small
-GDB and LLDB loader scripts, and it neither follows a live debugging session
-nor exports decompiled source.  No code from these projects is used; this
-implementation follows the public ELF (System V gABI and processor
-supplements), DWARF 4, PE/COFF, Mach-O and Microsoft linker `/MAP`
-documentation and the GDB and LLDB manuals.  The DWARF 4 standard (DWARF
-Debugging Information Format Committee, GNU Free Documentation License 1.3)
-was read as a reference; no text, figure or example from it is reproduced
-here.  Symbol Exporter is not affiliated with or endorsed by Vector 35,
-Hex-Rays or the authors of the projects above.
+Symbol Exporter writes a standalone ELF symbol file with DWARF 4, an
+MSVC-style linker map and small GDB and LLDB loader scripts; it does not
+follow a live debugging session or export decompiled source.  No code from
+these projects is used; this implementation follows the public ELF (System V
+gABI and processor supplements), DWARF 4, PE/COFF, Mach-O and Microsoft
+linker `/MAP` documentation and the GDB and LLDB manuals.  The DWARF 4
+standard (DWARF Debugging Information Format Committee, GNU Free
+Documentation License 1.3) was read as a reference; no text, figure or
+example from it is reproduced here.  Symbol Exporter is not affiliated with
+or endorsed by Vector 35, Hex-Rays or the authors of the projects above.
 
 ## Development
 
@@ -485,6 +478,25 @@ Opt-in environment variables:
 | `BN_INSTALL_DIR` | Binary Ninja installation for `tests/test_api_conformance.py` (skipped when none is found) |
 
 CI runs the suite on CPython 3.10, 3.11, 3.12 and 3.13 (Linux and Windows).
+
+### Manual checks
+
+LLDB 22, the build that ships with Binary Ninja, was run by hand against
+exported files:
+
+* `target symbols add` matches a symbol file to an ELF module by its
+  build-id.
+* For a PE module (a symbol file built from `notepad.exe`'s sections and
+  CodeView UUID), `target symbols add` uses only the DWARF, while the
+  separate-module script with `--slide` resolves every symbol, including
+  header symbols, untyped data, stubs and aliases, with and without DWARF.
+* LLDB reads the types, prototypes, namespaces, bit-fields and
+  split-function ranges; an address in a detached chunk resolves to its
+  function, relative to the entry.
+* LLDB finds namespaced types and class members by their qualified names,
+  with the four commands listed under "DWARF".
+* LLDB parses the files for x86, ARM/Thumb in both byte orders, AArch64,
+  MIPS, PowerPC 64 and RISC-V.
 
 ## License
 
