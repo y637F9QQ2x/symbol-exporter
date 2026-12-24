@@ -96,9 +96,9 @@ replaces either all four files or none of them.
   (symbol table only), and function symbols that Binary Ninja did not analyse
   into functions (size 0).
 * PLT entries and import thunks inside the module as `name@plt` functions,
-  and import address table and GOT slots as `__imp_name` objects (optional,
-  on by default).  External symbols, which live in other modules, are never
-  exported.
+  and import address table and GOT slots as `__imp_name` objects (both
+  optional, on by default).  External symbols, which live in other modules,
+  are never exported.
 * Data symbols (`DataSymbol`) with the size and type of the data variable at
   that address.  Data whose type cannot be represented is described as
   `unsigned char[size]`.
@@ -396,15 +396,18 @@ an earlier key is read, and saved again, under the new key.
 
 ## Prior art
 
-The projects below worked out and shared the idea of handing a disassembler's
-names and types to a debugger well before Symbol Exporter:
+Symbol Exporter is a modest, independent helper for one narrow workflow.  The
+idea of handing a disassembler's names and types to a debugger was worked out
+and shared by others well before it, and their work is gratefully
+acknowledged:
 
 * [DWARF Export](https://github.com/Vector35/binaryninja-api/tree/dev/plugins/dwarf/dwarf_export)
   by Vector 35 ships with Binary Ninja (its *Export as DWARF* command) and
   writes Binary Ninja's types, functions and data variables as DWARF in an
   ELF file.  Its source is part of
   [binaryninja-api](https://github.com/Vector35/binaryninja-api) (MIT); the
-  plugin's own crate declares Apache-2.0.
+  plugin's own crate declares Apache-2.0.  It is the natural choice whenever
+  its output covers what you need.
 * [syms2elf](https://github.com/danigargu/syms2elf) by Daniel García and
   Jesús Olmos (GPL-3.0) writes the functions IDA Pro or radare2 identified
   into an ELF symbol table; writing recovered names as ELF symbols for other
@@ -423,16 +426,17 @@ names and types to a debugger well before Symbol Exporter:
 * IDA Pro's [Create MAP file](https://docs.hex-rays.com/ida-actions/producemap)
   (Hex-Rays, commercial) writes a program's segments and names as a map file.
 
-Symbol Exporter writes a standalone ELF symbol file with DWARF 4, an
-MSVC-style linker map and small GDB and LLDB loader scripts; it does not
-follow a live debugging session or export decompiled source.  No code from
-these projects is used; this implementation follows the public ELF (System V
-gABI and processor supplements), DWARF 4, PE/COFF, Mach-O and Microsoft
-linker `/MAP` documentation and the GDB and LLDB manuals.  The DWARF 4
-standard (DWARF Debugging Information Format Committee, GNU Free
-Documentation License 1.3) was read as a reference; no text, figure or
-example from it is reproduced here.  Symbol Exporter is not affiliated with
-or endorsed by Vector 35, Hex-Rays or the authors of the projects above.
+Symbol Exporter covers just a part of what these tools offer: it writes a
+standalone ELF symbol file with DWARF 4, an MSVC-style linker map and small
+GDB and LLDB loader scripts, and it neither follows a live debugging session
+nor exports decompiled source.  No code from these projects is used; this
+implementation follows the public ELF (System V gABI and processor
+supplements), DWARF 4, PE/COFF, Mach-O and Microsoft linker `/MAP`
+documentation and the GDB and LLDB manuals.  The DWARF 4 standard (DWARF
+Debugging Information Format Committee, GNU Free Documentation License 1.3)
+was read as a reference; no text, figure or example from it is reproduced
+here.  Symbol Exporter is not affiliated with or endorsed by Vector 35,
+Hex-Rays or the authors of the projects above.
 
 ## Development
 
