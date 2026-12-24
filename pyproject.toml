@@ -2,7 +2,7 @@
 # This file only configures the development tools.
 [project]
 name = "symbol-exporter"
-version = "1.0.3"
+version = "1.0.4"
 description = "Export names and types as ELF/DWARF symbols"
 readme = "README.md"
 requires-python = ">=3.10"
