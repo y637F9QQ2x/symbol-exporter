@@ -258,7 +258,8 @@ def gdb_script(symbols: Iterable[Symbol], base: int, *, symbol_file: str = DEFAU
     ELF writer) and ``file_base`` the origin's address in the symbol file
     (default: the runtime origin).  Emits ``set $sym_base = <base>``, then
     ``add-symbol-file <path> <.text address> -s <section> <address> ...``
-    with every address written as ``$sym_base±offset``, a commented ``-o``
+    with every address written as ``$sym_base+offset`` or
+    ``$sym_base-offset``, a commented ``-o``
     alternative for GDB 8.3 and later, and up to ``verify_limit``
     ``info symbol`` checks.  ``build_id_path`` (``.build-id/xx/yyyy.debug``)
     adds a note on GDB's automatic loading by build-id.
@@ -581,7 +582,8 @@ def check_script(text: object, dialect: str) -> ScriptCheck:
     Checks every line for control characters, balanced quotes and dangling
     escapes, then checks each command against the subset of GDB/LLDB syntax
     the generators emit (hexadecimal addresses, ``set $var = 0x...`` and
-    ``$var±0x...`` address expressions for GDB, section names, file names).
+    ``$var+0x...`` or ``$var-0x...`` address expressions for GDB, section
+    names, file names).
     Comment lines start with ``#``.
     """
     _check_dialect(dialect)
