@@ -162,7 +162,7 @@ def _section_of(layout, address):
 
 
 def test_tls_overlay_gives_way_to_the_sections_it_overlaps():
-    """A .tbss placeholder overlapping .init_array/.fini_array must not swallow them (issue: LLDB TLS mapping)."""
+    """A .tbss placeholder overlapping .init_array/.fini_array must not swallow them (LLDB mapped TLS addresses to .tbss)."""
     sections = [Section(".tdata", 0x3DE0, 0x3DF0, DATA), Section(".tbss", 0x3DF0, 0x3E00, DATA, overlay=True),
                 Section(".init_array", 0x3DF0, 0x3DF8, DATA), Section(".fini_array", 0x3DF8, 0x3E00, DATA),
                 Section(".dynamic", 0x3E00, 0x3FC0, DATA)]

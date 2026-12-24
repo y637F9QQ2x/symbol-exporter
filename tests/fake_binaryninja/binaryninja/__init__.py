@@ -1211,7 +1211,7 @@ class Platform:
 
 
 class BinaryView:
-    """``bytearray``-backed view (the spec's FakeBinaryView).
+    """``bytearray``-backed stand-in for ``binaryninja.BinaryView``.
 
     ``parent_data`` becomes the raw ``parent_view``; ``original_image_base``
     defaults to the image base; ``analysis_state`` sets ``analysis_progress``.
